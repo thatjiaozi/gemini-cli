@@ -10,6 +10,10 @@ import {
   AuthType,
   createContentGeneratorConfig,
   getAuthTypeFromEnv,
+  DEFAULT_LOCAL_OPENAI_BASE_URL,
+  DEFAULT_LOCAL_MODEL,
+  OpenAIContentGenerator,
+  clearLocalModelDiscoveryCache,
   type ContentGenerator,
 } from './contentGenerator.js';
 import { createCodeAssistContentGenerator } from '../code_assist/codeAssist.js';
@@ -51,10 +55,29 @@ const mockConfig = {
 describe('getAuthTypeFromEnv', () => {
   beforeEach(() => {
     vi.stubEnv('GEMINI_API_KEY', '');
+    vi.stubEnv('GEMINI_LOCAL', '');
+    vi.stubEnv('GEMINI_LOCAL_URL', '');
+    vi.stubEnv('GEMINI_OPENAI_BASE_URL', '');
+    vi.stubEnv('OPENAI_BASE_URL', '');
   });
 
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it('should detect LOCAL_OPENAI first when GEMINI_LOCAL=1 even if GEMINI_API_KEY is set', () => {
+    vi.stubEnv('GEMINI_LOCAL', '1');
+    vi.stubEnv('GEMINI_API_KEY', 'stale-gemini-key');
+    expect(getAuthTypeFromEnv()).toBe(AuthType.LOCAL_OPENAI);
+  });
+
+  it('should detect LOCAL_OPENAI when GEMINI_LOCAL_URL or OPENAI_BASE_URL is set', () => {
+    vi.stubEnv('GEMINI_LOCAL_URL', 'http://127.0.0.1:9090');
+    expect(getAuthTypeFromEnv()).toBe(AuthType.LOCAL_OPENAI);
+
+    vi.stubEnv('GEMINI_LOCAL_URL', '');
+    vi.stubEnv('OPENAI_BASE_URL', 'http://localhost:8080/v1');
+    expect(getAuthTypeFromEnv()).toBe(AuthType.LOCAL_OPENAI);
   });
 
   it('should detect LOGIN_WITH_GOOGLE when GOOGLE_GENAI_USE_GCA is true', () => {
@@ -1466,6 +1489,136 @@ describe('createContentGenerator', () => {
       'user',
     );
   });
+
+  it('should create an OpenAIContentGenerator wrapped in LoggingContentGenerator for LOCAL_OPENAI and use discovered model when auto', async () => {
+    clearLocalModelDiscoveryCache();
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.endsWith('/v1/models')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              data: [{ id: 'discovered-qwen', meta: { n_ctx: 131072 } }],
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+                ),
+              );
+              controller.close();
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const localMockConfig = {
+        ...mockConfig,
+        getModel: vi.fn().mockReturnValue('auto'),
+        getSessionId: vi.fn().mockReturnValue('local-session-1'),
+      } as unknown as Config;
+
+      const generator = await createContentGenerator(
+        {
+          authType: AuthType.LOCAL_OPENAI,
+          baseUrl: 'http://127.0.0.1:8080/v1',
+          apiKey: 'local',
+        },
+        localMockConfig,
+      );
+
+      expect(generator).toBeInstanceOf(LoggingContentGenerator);
+      const wrapped = (generator as LoggingContentGenerator).getWrapped();
+      expect(wrapped).toBeInstanceOf(OpenAIContentGenerator);
+
+      await wrapped.generateContent(
+        { model: 'auto', contents: 'hello' },
+        'prompt-local',
+        'user' as LlmRole,
+      );
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        'http://127.0.0.1:8080/v1/models',
+        expect.any(Object),
+      );
+      const chatCall = fetchMock.mock.calls.find((c) =>
+        String(c[0]).endsWith('/v1/chat/completions'),
+      );
+      expect(chatCall).toBeDefined();
+      expect(JSON.parse(chatCall![1].body).model).toBe('discovered-qwen');
+      expect(chatCall![1].headers['x-session-id']).toBe('local-session-1');
+    } finally {
+      vi.unstubAllGlobals();
+      clearLocalModelDiscoveryCache();
+    }
+  });
+
+  it('should fall back to DEFAULT_LOCAL_MODEL for LOCAL_OPENAI when discovery fails and model is auto', async () => {
+    clearLocalModelDiscoveryCache();
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.endsWith('/v1/models')) {
+        return Promise.reject(new Error('offline'));
+      }
+      return Promise.resolve(
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+                ),
+              );
+              controller.close();
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const localMockConfig = {
+        ...mockConfig,
+        getModel: vi.fn().mockReturnValue('auto'),
+        getSessionId: vi.fn().mockReturnValue('local-session-2'),
+      } as unknown as Config;
+
+      const generator = await createContentGenerator(
+        {
+          authType: AuthType.LOCAL_OPENAI,
+          baseUrl: 'http://127.0.0.1:8080',
+          apiKey: 'local',
+        },
+        localMockConfig,
+      );
+
+      const wrapped = (generator as LoggingContentGenerator).getWrapped();
+      await wrapped.generateContent(
+        { model: 'auto', contents: 'hello' },
+        'prompt-local-2',
+        'user' as LlmRole,
+      );
+
+      const chatCall = fetchMock.mock.calls.find((c) =>
+        String(c[0]).endsWith('/v1/chat/completions'),
+      );
+      expect(JSON.parse(chatCall![1].body).model).toBe(DEFAULT_LOCAL_MODEL);
+    } finally {
+      vi.unstubAllGlobals();
+      clearLocalModelDiscoveryCache();
+    }
+  });
 });
 
 describe('createContentGeneratorConfig', () => {
@@ -1611,6 +1764,33 @@ describe('createContentGeneratorConfig', () => {
       AuthType.GATEWAY,
     );
     expect(config.apiKey).toBe('');
+    expect(config.vertexai).toBe(false);
+  });
+
+  it('should configure for LOCAL_OPENAI without calling loadApiKey and default baseUrl and apiKey', async () => {
+    vi.stubEnv('GEMINI_LOCAL', '1');
+    vi.stubEnv('OPENAI_API_KEY', '');
+    const config = await createContentGeneratorConfig(
+      mockConfig,
+      AuthType.LOCAL_OPENAI,
+    );
+    expect(loadApiKey).not.toHaveBeenCalled();
+    expect(config.authType).toBe(AuthType.LOCAL_OPENAI);
+    expect(config.baseUrl).toBe(DEFAULT_LOCAL_OPENAI_BASE_URL);
+    expect(config.apiKey).toBe('local');
+    expect(config.vertexai).toBe(false);
+  });
+
+  it('should configure for LOCAL_OPENAI using custom baseUrl and OPENAI_API_KEY when set', async () => {
+    vi.stubEnv('GEMINI_LOCAL_URL', 'http://127.0.0.1:9999/v1');
+    vi.stubEnv('OPENAI_API_KEY', 'sk-local-test');
+    const config = await createContentGeneratorConfig(
+      mockConfig,
+      AuthType.LOCAL_OPENAI,
+    );
+    expect(loadApiKey).not.toHaveBeenCalled();
+    expect(config.baseUrl).toBe('http://127.0.0.1:9999/v1');
+    expect(config.apiKey).toBe('sk-local-test');
     expect(config.vertexai).toBe(false);
   });
 });

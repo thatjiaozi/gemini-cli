@@ -33,8 +33,65 @@ type TokenCount = number;
 export const DEFAULT_TOKEN_LIMIT = 1_048_576;
 export const DEFAULT_OUTPUT_TOKEN_LIMIT = 65_536;
 export const GEMMA_4_TOKEN_LIMIT = 256_000;
+export const DEFAULT_LOCAL_TOKEN_LIMIT = 131_072;
+export const DEFAULT_LOCAL_OUTPUT_TOKEN_LIMIT = 16_384;
+
+const dynamicInputLimits = new Map<string, TokenCount>();
+const dynamicOutputLimits = new Map<string, TokenCount>();
+
+export function registerModelTokenLimit(
+  model: Model,
+  inputLimit: TokenCount,
+  outputLimit?: TokenCount,
+): void {
+  if (typeof model !== 'string') {
+    return;
+  }
+  const normalized = model.trim().toLowerCase();
+  if (!normalized) {
+    return;
+  }
+  if (Number.isFinite(inputLimit) && inputLimit > 0) {
+    const flooredInput = Math.floor(inputLimit);
+    dynamicInputLimits.set(model, flooredInput);
+    if (normalized !== model) {
+      dynamicInputLimits.set(normalized, flooredInput);
+    }
+  }
+  if (
+    outputLimit !== undefined &&
+    Number.isFinite(outputLimit) &&
+    outputLimit > 0
+  ) {
+    const flooredOutput = Math.floor(outputLimit);
+    dynamicOutputLimits.set(model, flooredOutput);
+    if (normalized !== model) {
+      dynamicOutputLimits.set(normalized, flooredOutput);
+    }
+  }
+}
+
+export function clearRegisteredModelTokenLimits(): void {
+  dynamicInputLimits.clear();
+  dynamicOutputLimits.clear();
+}
 
 export function tokenLimit(model: Model): TokenCount {
+  if (typeof model === 'string') {
+    const exact = dynamicInputLimits.get(model);
+    if (exact !== undefined) {
+      return exact;
+    }
+    const normalized = model.trim().toLowerCase();
+    const dynamicLimit = dynamicInputLimits.get(normalized);
+    if (dynamicLimit !== undefined) {
+      return dynamicLimit;
+    }
+    if (/^qwen/i.test(normalized) || /^local/i.test(normalized)) {
+      return DEFAULT_LOCAL_TOKEN_LIMIT;
+    }
+  }
+
   // Add other models as they become relevant or if specified by config
   // Pulled from https://ai.google.dev/gemini-api/docs/models
   switch (model) {
@@ -53,6 +110,21 @@ export function tokenLimit(model: Model): TokenCount {
 }
 
 export function outputTokenLimit(model: Model): TokenCount | undefined {
+  if (typeof model === 'string') {
+    const exact = dynamicOutputLimits.get(model);
+    if (exact !== undefined) {
+      return exact;
+    }
+    const normalized = model.trim().toLowerCase();
+    const dynamicLimit = dynamicOutputLimits.get(normalized);
+    if (dynamicLimit !== undefined) {
+      return dynamicLimit;
+    }
+    if (/^qwen/i.test(normalized) || /^local/i.test(normalized)) {
+      return DEFAULT_LOCAL_OUTPUT_TOKEN_LIMIT;
+    }
+  }
+
   // Add other models as they become relevant or if specified by config
   // Pulled from https://ai.google.dev/gemini-api/docs/models
   switch (model) {

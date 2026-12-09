@@ -12,6 +12,7 @@ import { GEMINI_DIR, makeRelative } from '../utils/paths.js';
 import { ApprovalMode } from '../policy/types.js';
 import * as snippets from './snippets.js';
 import * as legacySnippets from './snippets.legacy.js';
+import { renderLocalSystemPrompt } from './localPrompt.js';
 import {
   resolvePathFromEnv,
   applySubstitutions,
@@ -69,6 +70,7 @@ export class PromptProvider {
     const enabledToolNames = new Set(toolNames);
 
     const approvedPlanPath = context.config.getApprovedPlanPath();
+    const isLocalMode = context.config.isLocalModelMode?.() === true;
 
     const desiredModel = resolveModel(
       context.config.getActiveModel(),
@@ -106,6 +108,7 @@ export class PromptProvider {
     }
 
     let basePrompt: string;
+    let isPreFinalized = false;
 
     // --- Template File Override ---
     if (systemMdResolution.value && !systemMdResolution.isDisabled) {
@@ -130,6 +133,60 @@ export class PromptProvider {
         skillsPrompt,
         isModernModel,
       );
+    } else if (isLocalMode) {
+      const plansDir = isPlanMode
+        ? makeRelative(
+            context.config.storage.getPlansDir(),
+            context.config.getProjectRoot(),
+          ).replaceAll('\\', '/')
+        : undefined;
+      const localApprovedPlanPath =
+        isPlanMode && approvedPlanPath
+          ? makeRelative(
+              approvedPlanPath,
+              context.config.getProjectRoot(),
+            ).replaceAll('\\', '/')
+          : approvedPlanPath;
+
+      basePrompt = renderLocalSystemPrompt({
+        interactive: interactiveMode,
+        approvalMode,
+        isPlanMode,
+        planModeToolsList: isPlanMode ? planModeToolsList : undefined,
+        plansDir,
+        approvedPlanPath: localApprovedPlanPath,
+        subAgents: this.withSection(
+          'agentContexts',
+          () =>
+            context.config
+              .getAgentRegistry()
+              .getAllDefinitions()
+              .map((d) => ({
+                name: d.name,
+                description: d.description,
+              })),
+          enabledToolNames.has(AGENT_TOOL_NAME),
+        ),
+        skills: this.withSection(
+          'agentSkills',
+          () =>
+            skills.map((s) => ({
+              name: s.name,
+              description: s.description,
+              location: s.location,
+            })),
+          skills.length > 0,
+        ),
+        sandbox: this.withSection('sandbox', () => ({
+          mode: getSandboxMode(),
+          toolSandboxingEnabled: context.config.getSandboxEnabled(),
+        })),
+        taskTracker: trackerDir,
+        isGitRepo: isSectionEnabled('git') && isGitRepository(process.cwd()),
+        contextFilenames,
+        userMemory,
+      });
+      isPreFinalized = true;
     } else {
       // --- Standard Composition ---
       const hasHierarchicalMemory =
@@ -263,17 +320,19 @@ export class PromptProvider {
     }
 
     // --- Finalization (Shell) ---
-    const finalPrompt = activeSnippets.renderFinalShell(
-      basePrompt,
-      userMemory,
-      contextFilenames,
-    );
+    const finalPrompt = isPreFinalized
+      ? basePrompt
+      : activeSnippets.renderFinalShell(
+          basePrompt,
+          userMemory,
+          contextFilenames,
+        );
 
     // Sanitize erratic newlines from composition
     let sanitizedPrompt = finalPrompt.replace(/\n{3,}/g, '\n\n');
 
-    // Context Reinjection (Active Topic)
-    if (isTopicUpdateNarrationEnabled) {
+    // Context Reinjection (Active Topic) - disabled in local mode to keep KV cache prefix invariant
+    if (isTopicUpdateNarrationEnabled && !isLocalMode) {
       const activeTopic = context.config.topicState.getTopic();
       if (activeTopic) {
         const sanitizedTopic = activeTopic

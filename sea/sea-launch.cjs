@@ -21,7 +21,15 @@ const crypto = require('node:crypto');
  * @param {function} resolveFn
  * @returns {boolean} True if an argument was removed.
  */
-function sanitizeArgv(argv, execPath, resolveFn = path.resolve) {
+function sanitizeArgv(
+  argv,
+  execPath,
+  resolveFn = path.resolve,
+  argv0 = process.argv0,
+) {
+  if (argv.length > 1 && argv0 && argv[1] === argv0 && argv[1] !== execPath) {
+    argv[1] = execPath;
+  }
   if (argv.length > 2) {
     const binaryAbs = execPath;
     const arg2Abs = resolveFn(argv[2]);
@@ -222,10 +230,48 @@ function prepareRuntime(manifest, getAssetFn, deps = {}) {
   return runtimeDir;
 }
 
+/**
+ * Defaults standalone SEA binary invocations to the local OpenAI-compatible
+ * server (port 8080) when no explicit local/cloud auth variables are present.
+ * Setting GEMINI_LOCAL=0 or GEMINI_LOCAL=false disables this auto-default.
+ * @param {Record<string, string | undefined>} processEnv
+ * @returns {boolean} True if GEMINI_LOCAL was defaulted to '1'.
+ */
+function applyLocalBinaryDefaults(processEnv = process.env) {
+  const explicitLocal = (processEnv.GEMINI_LOCAL || '').trim().toLowerCase();
+  if (
+    explicitLocal === '0' ||
+    explicitLocal === 'false' ||
+    explicitLocal === 'no'
+  ) {
+    delete processEnv.GEMINI_LOCAL;
+    return false;
+  }
+
+  const hasAnyAuthOrEndpoint = Boolean(
+    explicitLocal ||
+      (processEnv.GEMINI_LOCAL_URL || '').trim() ||
+      (processEnv.GEMINI_OPENAI_BASE_URL || '').trim() ||
+      (processEnv.OPENAI_BASE_URL || '').trim() ||
+      (processEnv.GEMINI_API_KEY || '').trim() ||
+      (processEnv.GOOGLE_API_KEY || '').trim() ||
+      processEnv.GOOGLE_GENAI_USE_VERTEXAI === 'true' ||
+      processEnv.GOOGLE_GENAI_USE_GCA === 'true' ||
+      (processEnv.GOOGLE_GEMINI_BASE_URL || '').trim(),
+  );
+
+  if (!hasAnyAuthOrEndpoint) {
+    processEnv.GEMINI_LOCAL = '1';
+    return true;
+  }
+  return false;
+}
+
 // --- Main Execution ---
 
 async function main(getAssetFn = getAsset) {
   process.env.IS_BINARY = 'true';
+  applyLocalBinaryDefaults(process.env);
 
   if (nodeModule.enableCompileCache) {
     nodeModule.enableCompileCache();
@@ -252,8 +298,22 @@ async function main(getAssetFn = getAsset) {
   });
 
   const mainPath = path.join(runtimeDir, 'gemini.mjs');
+  const loaderPath = path.join(runtimeDir, 'sea-esm-loader.cjs');
 
-  await import(pathToFileURL(mainPath).href).catch((err) => {
+  const launchPromise = (() => {
+    try {
+      if (fs.existsSync(loaderPath)) {
+        const diskRequire = nodeModule.createRequire(loaderPath);
+        const loadEsm = diskRequire(loaderPath);
+        return loadEsm(mainPath);
+      }
+    } catch {
+      // Fall through to direct import (e.g., mocked fs in unit tests)
+    }
+    return import(pathToFileURL(mainPath).href);
+  })();
+
+  await launchPromise.catch((err) => {
     console.error('Fatal Error: Failed to launch. Please reinstall.', err);
     console.error(err);
     process.exit(1);
@@ -274,5 +334,6 @@ module.exports = {
   getSafeName,
   verifyIntegrity,
   prepareRuntime,
+  applyLocalBinaryDefaults,
   main,
 };

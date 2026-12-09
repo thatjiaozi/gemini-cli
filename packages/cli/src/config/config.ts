@@ -28,6 +28,9 @@ import {
   getErrorMessage,
   getPty,
   debugLogger,
+  DEFAULT_LOCAL_MODEL,
+  DEFAULT_LOCAL_OPENAI_BASE_URL,
+  getLocalOpenAIBaseUrl,
   ASK_USER_TOOL_NAME,
   getVersion,
   coreEvents,
@@ -82,6 +85,8 @@ import { runExitCleanup } from '../utils/cleanup.js';
 export interface CliArgs {
   query: string | undefined;
   model: string | undefined;
+  local?: boolean | undefined;
+  baseUrl?: string | undefined;
   sandbox: boolean | string | undefined;
   debug: boolean | undefined;
   prompt: string | undefined;
@@ -300,6 +305,17 @@ export async function parseArguments(
           type: 'string',
           nargs: 1,
           description: `Model`,
+        })
+        .option('local', {
+          type: 'boolean',
+          description:
+            'Use local OpenAI-compatible model server (defaults to http://127.0.0.1:8080)',
+        })
+        .option('base-url', {
+          type: 'string',
+          nargs: 1,
+          description:
+            'Base URL for local/OpenAI-compatible model server (e.g. http://127.0.0.1:8080)',
         })
         .option('prompt', {
           alias: 'p',
@@ -650,6 +666,35 @@ export function isDebugMode(argv: CliArgs): boolean {
   );
 }
 
+/**
+ * Resolves whether local OpenAI-compatible mode is active and its target base URL.
+ */
+export function resolveLocalModeEnv(
+  argv: Partial<CliArgs>,
+  specifiedModel?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { isLocal: boolean; baseUrl?: string } {
+  const explicitBaseUrl = argv.baseUrl?.trim();
+  const envBaseUrl = getLocalOpenAIBaseUrl(env);
+  const isQwenModel = Boolean(
+    specifiedModel && /^qwen/i.test(specifiedModel.trim()),
+  );
+  const isLocal =
+    argv.local === true ||
+    Boolean(explicitBaseUrl) ||
+    Boolean(envBaseUrl) ||
+    isQwenModel;
+
+  if (!isLocal) {
+    return { isLocal: false };
+  }
+
+  return {
+    isLocal: true,
+    baseUrl: explicitBaseUrl || envBaseUrl || DEFAULT_LOCAL_OPENAI_BASE_URL,
+  };
+}
+
 export interface LoadCliConfigOptions {
   cwd?: string;
   projectHooks?: { [K in HookEventName]?: HookDefinition[] } & {
@@ -930,10 +975,20 @@ export async function loadCliConfig(
       ? undefined
       : String(rawModel ?? '').trim() || '';
 
+  const localMode = resolveLocalModeEnv(argv, specifiedModel, process.env);
+  if (localMode.isLocal && localMode.baseUrl) {
+    process.env['GEMINI_LOCAL'] = '1';
+    process.env['GEMINI_LOCAL_URL'] = localMode.baseUrl;
+  }
+
+  const localDefaultModel =
+    process.env['GEMINI_LOCAL_MODEL']?.trim() || DEFAULT_LOCAL_MODEL;
   const resolvedModel =
-    specifiedModel === GEMINI_MODEL_ALIAS_AUTO
-      ? defaultModel
-      : specifiedModel || defaultModel;
+    !specifiedModel || specifiedModel === GEMINI_MODEL_ALIAS_AUTO
+      ? localMode.isLocal
+        ? localDefaultModel
+        : defaultModel
+      : specifiedModel;
   const sandboxConfig = await loadSandboxConfig(settings, argv);
   if (sandboxConfig) {
     const existingPaths = sandboxConfig.allowedPaths || [];

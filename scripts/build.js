@@ -17,7 +17,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { execSync } from 'node:child_process';
+import { execSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,30 +33,57 @@ if (!existsSync(join(root, 'node_modules'))) {
 // build all workspaces/packages
 execSync('npm run generate', { stdio: 'inherit', cwd: root });
 
+function runWorkspaceBuild(workspaceName) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('npm', ['run', 'build', '-w', workspaceName], {
+      stdio: 'inherit',
+      cwd: root,
+      shell: process.platform === 'win32',
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`Build failed for ${workspaceName} (exit ${code})`));
+      }
+    });
+  });
+}
+
 if (process.env.CI) {
   console.log('CI environment detected. Building workspaces sequentially...');
-  execSync('npm run build --workspaces', { stdio: 'inherit', cwd: root });
-} else {
-  // Build core first because everyone depends on it
-  console.log('Building @google/gemini-cli-core...');
   execSync('npm run build -w @google/gemini-cli-core', {
     stdio: 'inherit',
     cwd: root,
   });
+  execSync('npm run build -w @google/gemini-cli-devtools', {
+    stdio: 'inherit',
+    cwd: root,
+  });
+  execSync('npm run build --workspaces', { stdio: 'inherit', cwd: root });
+} else {
+  // Stage 1: Build core + leaf workspaces depended on by cli/tests
+  console.log('Building @google/gemini-cli-core and shared dependencies...');
+  await Promise.all([
+    runWorkspaceBuild('@google/gemini-cli-core'),
+    runWorkspaceBuild('@google/gemini-cli-devtools'),
+  ]);
 
-  // Build the rest in parallel
-  console.log('Building other workspaces in parallel...');
+  // Stage 2: Build remaining workspaces in parallel (avoids npm-run-all EUNKNOWNCONFIG on npm 12+)
+  console.log('Building dependent workspaces in parallel...');
   const workspaceInfo = JSON.parse(
     execSync('npm query .workspace --json', { cwd: root, encoding: 'utf-8' }),
   );
+  const builtStage1 = new Set([
+    '@google/gemini-cli-core',
+    '@google/gemini-cli-devtools',
+  ]);
   const parallelWorkspaces = workspaceInfo
     .map((w) => w.name)
-    .filter((name) => name !== '@google/gemini-cli-core');
+    .filter((name) => !builtStage1.has(name));
 
-  execSync(
-    `npx --no-install npm-run-all --parallel ${parallelWorkspaces.map((w) => `"build -w ${w}"`).join(' ')}`,
-    { stdio: 'inherit', cwd: root },
-  );
+  await Promise.all(parallelWorkspaces.map((w) => runWorkspaceBuild(w)));
 }
 
 // also build container image if sandboxing is enabled

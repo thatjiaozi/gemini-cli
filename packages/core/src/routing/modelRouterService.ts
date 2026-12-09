@@ -23,6 +23,7 @@ import { ApprovalModeStrategy } from './strategies/approvalModeStrategy.js';
 import { logModelRouting } from '../telemetry/loggers.js';
 import { ModelRoutingEvent } from '../telemetry/types.js';
 import { debugLogger } from '../utils/debugLogger.js';
+import { AuthType } from '../core/contentGenerator.js';
 
 /**
  * A centralized service for making model routing decisions.
@@ -66,6 +67,14 @@ export class ModelRouterService {
     );
   }
 
+  private isLocalModelMode(): boolean {
+    return Boolean(
+      this.config?.isLocalModelMode?.() ||
+        this.config?.getContentGeneratorConfig?.()?.authType ===
+          AuthType.LOCAL_OPENAI,
+    );
+  }
+
   /**
    * Determines which model to use for a given request context.
    *
@@ -75,23 +84,38 @@ export class ModelRouterService {
   async route(context: RoutingContext): Promise<RoutingDecision> {
     const startTime = Date.now();
     let decision: RoutingDecision | undefined;
-
-    const [enableNumericalRouting, thresholdValue] = await Promise.all([
-      this.config.getNumericalRoutingEnabled(),
-      this.config.getResolvedClassifierThreshold(),
-    ]);
-    const classifierThreshold = String(thresholdValue);
+    let enableNumericalRouting: boolean | undefined;
+    let classifierThreshold: string | undefined;
 
     let failed = false;
     let error_message: string | undefined;
 
     try {
-      decision = await this.strategy.route(
-        context,
-        this.config,
-        this.config.getBaseLlmClient(),
-        this.config.getLocalLiteRtLmClient(),
-      );
+      if (this.isLocalModelMode()) {
+        decision = {
+          model: this.config.getActiveModel?.() ?? this.config.getModel(),
+          metadata: {
+            source: 'LocalDirect',
+            latencyMs: Date.now() - startTime,
+            reasoning:
+              'Bypassed classifier routing in local single-slot model mode to preserve KV cache.',
+          },
+        };
+      } else {
+        const [numericalRouting, thresholdValue] = await Promise.all([
+          this.config.getNumericalRoutingEnabled(),
+          this.config.getResolvedClassifierThreshold(),
+        ]);
+        enableNumericalRouting = numericalRouting;
+        classifierThreshold = String(thresholdValue);
+
+        decision = await this.strategy.route(
+          context,
+          this.config,
+          this.config.getBaseLlmClient(),
+          this.config.getLocalLiteRtLmClient(),
+        );
+      }
 
       debugLogger.debug(
         `[Routing] Selected model: ${decision.model} (Source: ${decision.metadata.source}, Latency: ${decision.metadata.latencyMs}ms)\n\t[Routing] Reasoning: ${decision.metadata.reasoning}`,

@@ -32,6 +32,17 @@ import { getVersion, resolveModel } from '../../index.js';
 import type { LlmRole } from '../telemetry/llmRole.js';
 import { ModelMappingContentGenerator } from './modelMappingContentGenerator.js';
 import { getBackendModelMappings } from '../config/models.js';
+import {
+  OpenAIContentGenerator,
+  discoverLocalModel,
+  clearLocalModelDiscoveryCache,
+} from './openaiContentGenerator.js';
+
+export {
+  OpenAIContentGenerator,
+  discoverLocalModel,
+  clearLocalModelDiscoveryCache,
+};
 
 /**
  * Interface abstracting the core functionalities for generating content and counting tokens.
@@ -67,17 +78,47 @@ export enum AuthType {
   LEGACY_CLOUD_SHELL = 'cloud-shell',
   COMPUTE_ADC = 'compute-default-credentials',
   GATEWAY = 'gateway',
+  LOCAL_OPENAI = 'local-openai',
+}
+
+export const DEFAULT_LOCAL_OPENAI_BASE_URL = 'http://127.0.0.1:8080';
+export const DEFAULT_LOCAL_MODEL = 'qwen';
+
+export function isLocalOpenAIAuth(authType?: AuthType | string): boolean {
+  return authType === AuthType.LOCAL_OPENAI;
+}
+
+export function getLocalOpenAIBaseUrl(
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  const explicit =
+    env['GEMINI_LOCAL_URL']?.trim() ||
+    env['GEMINI_OPENAI_BASE_URL']?.trim() ||
+    env['OPENAI_BASE_URL']?.trim();
+  if (explicit) {
+    return explicit;
+  }
+  const localFlag = env['GEMINI_LOCAL']?.trim().toLowerCase();
+  if (localFlag === '1' || localFlag === 'true' || localFlag === 'yes') {
+    return DEFAULT_LOCAL_OPENAI_BASE_URL;
+  }
+  return undefined;
 }
 
 /**
  * Detects the best authentication type based on environment variables.
  *
  * Checks in order:
- * 1. GOOGLE_GENAI_USE_GCA=true -> LOGIN_WITH_GOOGLE
- * 2. GOOGLE_GENAI_USE_VERTEXAI=true -> USE_VERTEX_AI
- * 3. GEMINI_API_KEY -> USE_GEMINI
+ * 1. GEMINI_LOCAL / GEMINI_LOCAL_URL / GEMINI_OPENAI_BASE_URL / OPENAI_BASE_URL -> LOCAL_OPENAI
+ * 2. GOOGLE_GENAI_USE_GCA=true -> LOGIN_WITH_GOOGLE
+ * 3. GOOGLE_GENAI_USE_VERTEXAI=true -> USE_VERTEX_AI
+ * 4. GOOGLE_GEMINI_BASE_URL -> GATEWAY
+ * 5. GEMINI_API_KEY -> USE_GEMINI
  */
 export function getAuthTypeFromEnv(): AuthType | undefined {
+  if (getLocalOpenAIBaseUrl()) {
+    return AuthType.LOCAL_OPENAI;
+  }
   if (process.env['GOOGLE_GENAI_USE_GCA'] === 'true') {
     return AuthType.LOGIN_WITH_GOOGLE;
   }
@@ -171,6 +212,20 @@ export async function createContentGeneratorConfig(
     return contentGeneratorConfig;
   }
 
+  if (authType === AuthType.LOCAL_OPENAI) {
+    const envForLocal = config?.env
+      ? { ...process.env, ...config.env }
+      : process.env;
+    contentGeneratorConfig.baseUrl =
+      baseUrl ||
+      getLocalOpenAIBaseUrl(envForLocal) ||
+      DEFAULT_LOCAL_OPENAI_BASE_URL;
+    contentGeneratorConfig.apiKey =
+      apiKey || getEnv('OPENAI_API_KEY') || 'local';
+    contentGeneratorConfig.vertexai = false;
+    return contentGeneratorConfig;
+  }
+
   const geminiApiKey =
     apiKey || getEnv('GEMINI_API_KEY') || (await loadApiKey()) || undefined;
   const googleApiKey = getEnv('GOOGLE_API_KEY') || undefined;
@@ -225,6 +280,44 @@ export async function createContentGenerator(
         gcConfig.fakeResponses,
       );
       return new LoggingContentGenerator(fakeGenerator, gcConfig);
+    }
+    if (config.authType === AuthType.LOCAL_OPENAI) {
+      const envForLocal = gcConfig?.env
+        ? { ...process.env, ...gcConfig.env }
+        : process.env;
+      const baseUrl =
+        config.baseUrl ||
+        getLocalOpenAIBaseUrl(envForLocal) ||
+        DEFAULT_LOCAL_OPENAI_BASE_URL;
+      validateBaseUrl(baseUrl);
+      const discovered = await discoverLocalModel(baseUrl);
+      const configuredModel = gcConfig?.getModel?.();
+      const defaultModel =
+        !configuredModel ||
+        configuredModel === 'auto' ||
+        configuredModel === 'auto-gemini-3' ||
+        configuredModel === 'auto-gemini-2.5'
+          ? discovered?.modelId || DEFAULT_LOCAL_MODEL
+          : configuredModel;
+      const customHeadersEnv =
+        process.env['GEMINI_CLI_CUSTOM_HEADERS'] || undefined;
+      const customHeadersMap = parseCustomHeaders(customHeadersEnv);
+      const mergedHeaders =
+        Object.keys(customHeadersMap).length > 0 || config.customHeaders
+          ? { ...customHeadersMap, ...config.customHeaders }
+          : undefined;
+      const resolvedSessionId = sessionId ?? gcConfig?.getSessionId?.();
+
+      return new LoggingContentGenerator(
+        new OpenAIContentGenerator({
+          baseUrl,
+          apiKey: config.apiKey,
+          sessionId: resolvedSessionId,
+          customHeaders: mergedHeaders,
+          defaultModel,
+        }),
+        gcConfig,
+      );
     }
     const version = await getVersion();
     const model = resolveModel(

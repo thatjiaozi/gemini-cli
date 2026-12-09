@@ -38,6 +38,16 @@ const entitlementsPath = join(root, 'scripts/entitlements.plist');
  * @param {string[]} args
  * @param {object} options
  */
+function buildCleanChildEnv(baseEnv = process.env) {
+  const cleanEnv = { ...baseEnv };
+  for (const key of Object.keys(cleanEnv)) {
+    if (/^npm_config_sandboximageuri$/i.test(key)) {
+      delete cleanEnv[key];
+    }
+  }
+  return cleanEnv;
+}
+
 function runCommand(command, args, options = {}) {
   let finalCommand = command;
   let useShell = options.shell || false;
@@ -55,8 +65,12 @@ function runCommand(command, args, options = {}) {
     stdio: 'inherit',
     cwd: root,
     shell: useShell,
+    env: buildCleanChildEnv(options.env || process.env),
     ...options,
   };
+  if (!options.env) {
+    finalOptions.env = buildCleanChildEnv(process.env);
+  }
 
   const result = spawnSync(finalCommand, args, finalOptions);
 
@@ -175,10 +189,21 @@ if (existsSync(distDir)) {
 mkdirSync(distDir, { recursive: true });
 
 // 2. Build Bundle
-console.log('Running npm clean, install, and bundle...');
+const shouldCleanInstall =
+  process.env.CLEAN_INSTALL === 'true' ||
+  !existsSync(join(root, 'node_modules'));
+console.log(
+  shouldCleanInstall
+    ? 'Running npm clean, install (--allow-remote=all), and bundle...'
+    : 'Reusing existing node_modules; cleaning stale bundle output and running npm run bundle...',
+);
 try {
-  runCommand('npm', ['run', 'clean']);
-  runCommand('npm', ['install']);
+  if (shouldCleanInstall) {
+    runCommand('npm', ['run', 'clean']);
+    runCommand('npm', ['install', '--allow-remote=all']);
+  } else if (existsSync(bundleDir)) {
+    rmSync(bundleDir, { recursive: true, force: true });
+  }
   runCommand('npm', ['run', 'bundle']);
 } catch (e) {
   console.error('Build step failed:', e.message);
@@ -279,6 +304,21 @@ const manifest = {
   files: [],
 };
 
+// Generate disk-backed ESM bootstrap helper so Node 25+/26+ SEA embedderRunCjs
+// can dynamically import top-level-await ESM bundles from runtimeDir without
+// hitting ERR_UNKNOWN_BUILTIN_MODULE in importModuleDynamicallyForEmbedder.
+const esmLoaderPath = join(bundleDir, 'sea-esm-loader.cjs');
+const esmLoaderSource =
+  "const { pathToFileURL } = require('node:url');\nmodule.exports = (entryPath) => import(pathToFileURL(entryPath).href);\n";
+writeFileSync(esmLoaderPath, esmLoaderSource);
+const esmLoaderHash = sha256(Buffer.from(esmLoaderSource));
+assets['sea-esm-loader.cjs'] = esmLoaderPath;
+manifest.files.push({
+  key: 'sea-esm-loader.cjs',
+  path: 'sea-esm-loader.cjs',
+  hash: esmLoaderHash,
+});
+
 // Add all javascript chunks from the bundle directory
 const jsFiles = globSync('*.js', { cwd: bundleDir });
 for (const jsFile of jsFiles) {
@@ -327,6 +367,36 @@ for (const sbFile of sbFiles) {
   manifest.files.push({ key: sbFile, path: sbFile, hash: hash });
 }
 
+// Add worker scripts (e.g. Ink render process worker/worker-entry.js)
+const workerDir = join(bundleDir, 'worker');
+if (existsSync(workerDir)) {
+  const workerFiles = globSync('**/*.js', { cwd: workerDir, nodir: true });
+  for (const workerFile of workerFiles) {
+    const fsPath = join(workerDir, workerFile);
+    const relativePath = join('worker', workerFile);
+    const content = readFileSync(fsPath);
+    const hash = sha256(content);
+    const assetKey = `worker:${workerFile}`;
+    assets[assetKey] = fsPath;
+    manifest.files.push({ key: assetKey, path: relativePath, hash: hash });
+  }
+}
+
+// Add built-in skill definitions so the single binary has zero sidecar dependencies
+const builtinDir = join(bundleDir, 'builtin');
+if (existsSync(builtinDir)) {
+  const builtinFiles = globSync('**/*', { cwd: builtinDir, nodir: true });
+  for (const builtinFile of builtinFiles) {
+    const fsPath = join(builtinDir, builtinFile);
+    const relativePath = join('builtin', builtinFile);
+    const content = readFileSync(fsPath);
+    const hash = sha256(content);
+    const assetKey = `builtin:${builtinFile}`;
+    assets[assetKey] = fsPath;
+    manifest.files.push({ key: assetKey, path: relativePath, hash: hash });
+  }
+}
+
 // Add policy files
 const policyDir = join(bundleDir, 'policies');
 if (existsSync(policyDir)) {
@@ -369,38 +439,13 @@ if (includeNativeModules) {
 
 writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 
-const seaConfig = {
-  main: 'sea/sea-launch.cjs',
-  output: 'dist/sea-prep.blob',
-  disableExperimentalSEAWarning: true,
-  assets: assets,
-};
-
-writeFileSync(seaConfigPath, JSON.stringify(seaConfig, null, 2));
-console.log(`Configured ${Object.keys(assets).length} embedded assets.`);
-
-// 5. Generate SEA Blob
-console.log('Generating SEA blob...');
-try {
-  runCommand('node', ['--experimental-sea-config', 'sea-config.json']);
-} catch (e) {
-  console.error('Failed to generate SEA blob:', e.message);
-  // Cleanup
-  if (existsSync(seaConfigPath)) rmSync(seaConfigPath);
-  if (existsSync(manifestPath)) rmSync(manifestPath);
-  if (existsSync(stagingDir))
-    rmSync(stagingDir, { recursive: true, force: true });
-  process.exit(1);
+function supportsNativeBuildSea() {
+  const probe = spawnSync(process.execPath, ['--help'], {
+    encoding: 'utf8',
+  });
+  return Boolean(probe.stdout && probe.stdout.includes('--build-sea'));
 }
 
-// Check blob existence
-const blobPath = join(distDir, 'sea-prep.blob');
-if (!existsSync(blobPath)) {
-  console.error('Error: sea-prep.blob not found in dist/');
-  process.exit(1);
-}
-
-// 6. Identify Target & Prepare Binary
 const platform = process.platform;
 const arch = process.arch;
 const targetName = `${platform}-${arch}`;
@@ -412,87 +457,104 @@ mkdirSync(targetDir, { recursive: true });
 const nodeBinary = process.execPath;
 const binaryName = platform === 'win32' ? 'gemini.exe' : 'gemini';
 const targetBinaryPath = join(targetDir, binaryName);
+const useNativeBuildSea = supportsNativeBuildSea();
 
-console.log(`Copying node binary from ${nodeBinary} to ${targetBinaryPath}...`);
-copyFileSync(nodeBinary, targetBinaryPath);
+const seaConfig = {
+  main: 'sea/sea-launch.cjs',
+  output: useNativeBuildSea ? targetBinaryPath : 'dist/sea-prep.blob',
+  disableExperimentalSEAWarning: true,
+  assets: assets,
+};
 
-if (platform === 'darwin') {
-  console.log(`Thinning universal binary for ${arch}...`);
+writeFileSync(seaConfigPath, JSON.stringify(seaConfig, null, 2));
+console.log(`Configured ${Object.keys(assets).length} embedded assets.`);
+
+if (useNativeBuildSea) {
+  // Node 25.5+ / 26+ built-in SEA builder (avoids postject/LIEF corruption on stripped Linux ELF binaries)
+  console.log(
+    `Building SEA directly with native 'node --build-sea' -> ${targetBinaryPath}...`,
+  );
   try {
-    // Attempt to thin the binary. Will fail safely if it's not a fat binary.
-    runCommand('lipo', [
-      targetBinaryPath,
-      '-thin',
-      arch,
-      '-output',
-      targetBinaryPath,
-    ]);
+    runCommand(nodeBinary, [`--build-sea=${seaConfigPath}`]);
+    chmodSync(targetBinaryPath, 0o755);
   } catch (e) {
-    console.log(`Skipping lipo thinning: ${e.message}`);
+    console.error('Failed to build SEA binary with --build-sea:', e.message);
+    if (existsSync(seaConfigPath)) rmSync(seaConfigPath);
+    if (existsSync(manifestPath)) rmSync(manifestPath);
+    if (existsSync(stagingDir))
+      rmSync(stagingDir, { recursive: true, force: true });
+    process.exit(1);
   }
-}
+} else {
+  // 5. Generate SEA Blob (legacy Node 20-24 path)
+  console.log('Generating SEA blob...');
+  try {
+    runCommand('node', ['--experimental-sea-config', 'sea-config.json']);
+  } catch (e) {
+    console.error('Failed to generate SEA blob:', e.message);
+    // Cleanup
+    if (existsSync(seaConfigPath)) rmSync(seaConfigPath);
+    if (existsSync(manifestPath)) rmSync(manifestPath);
+    if (existsSync(stagingDir))
+      rmSync(stagingDir, { recursive: true, force: true });
+    process.exit(1);
+  }
 
-// Remove existing signature using helper
-removeSignature(targetBinaryPath);
+  // Check blob existence
+  const blobPath = join(distDir, 'sea-prep.blob');
+  if (!existsSync(blobPath)) {
+    console.error('Error: sea-prep.blob not found in dist/');
+    process.exit(1);
+  }
 
-// Copy standard bundle assets (policies, .sb files)
-console.log('Copying additional resources...');
-if (existsSync(bundleDir)) {
-  cpSync(bundleDir, targetDir, { recursive: true });
-}
-
-// Clean up source JS files from output (we only want embedded)
-const filesToRemove = [
-  'gemini.mjs',
-  'gemini.mjs.map',
-  'gemini-sea.cjs',
-  'sea-launch.cjs',
-  'manifest.json',
-  'native_modules',
-  'policies',
-];
-
-filesToRemove.forEach((f) => {
-  const p = join(targetDir, f);
-  if (existsSync(p)) rmSync(p, { recursive: true, force: true });
-});
-
-// Remove all chunk and entry .js/.js.map files
-const jsFilesToRemove = globSync('*.{js,js.map}', { cwd: targetDir });
-for (const f of jsFilesToRemove) {
-  rmSync(join(targetDir, f));
-}
-
-// Remove .sb files from targetDir
-const sbFilesToRemove = globSync('sandbox-macos-*.sb', { cwd: targetDir });
-for (const f of sbFilesToRemove) {
-  rmSync(join(targetDir, f));
-}
-
-// 7. Inject Blob
-console.log('Injecting SEA blob...');
-const sentinelFuse = 'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2';
-
-try {
-  chmodSync(targetBinaryPath, 0o755);
-  const args = [
-    'postject',
-    targetBinaryPath,
-    'NODE_SEA_BLOB',
-    blobPath,
-    '--sentinel-fuse',
-    sentinelFuse,
-  ];
+  // 6. Prepare Binary
+  console.log(`Copying node binary from ${nodeBinary} to ${targetBinaryPath}...`);
+  copyFileSync(nodeBinary, targetBinaryPath);
 
   if (platform === 'darwin') {
-    args.push('--macho-segment-name', 'NODE_SEA');
+    console.log(`Thinning universal binary for ${arch}...`);
+    try {
+      runCommand('lipo', [
+        targetBinaryPath,
+        '-thin',
+        arch,
+        '-output',
+        targetBinaryPath,
+      ]);
+    } catch (e) {
+      console.log(`Skipping lipo thinning: ${e.message}`);
+    }
   }
 
-  runCommand('npx', ['--yes', ...args]);
-  console.log('Injection successful.');
-} catch (e) {
-  console.error('Postject failed:', e.message);
-  process.exit(1);
+  removeSignature(targetBinaryPath);
+
+  // 7. Inject Blob
+  console.log('Injecting SEA blob...');
+  const sentinelFuse = 'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2';
+
+  try {
+    chmodSync(targetBinaryPath, 0o755);
+    const args = [
+      'postject',
+      targetBinaryPath,
+      'NODE_SEA_BLOB',
+      blobPath,
+      '--sentinel-fuse',
+      sentinelFuse,
+    ];
+
+    if (platform === 'darwin') {
+      args.push('--macho-segment-name', 'NODE_SEA');
+    }
+
+    runCommand('npx', ['--yes', ...args]);
+    console.log('Injection successful.');
+  } catch (e) {
+    console.error('Postject failed:', e.message);
+    process.exit(1);
+  } finally {
+    if (existsSync(blobPath)) rmSync(blobPath);
+  }
 }
 
 // 8. Final Signing
@@ -506,7 +568,6 @@ try {
 
 // 9. Cleanup
 console.log('Cleaning up artifacts...');
-rmSync(blobPath);
 if (existsSync(seaConfigPath)) rmSync(seaConfigPath);
 if (existsSync(manifestPath)) rmSync(manifestPath);
 if (existsSync(stagingDir))

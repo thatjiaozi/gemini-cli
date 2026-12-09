@@ -13,6 +13,7 @@ import {
   BASE_GEMINI_FLASH_LITE_MODEL,
   LATEST_GEMINI_FLASH_LITE_MODEL,
   DEFAULT_GEMINI_MODEL,
+  QWEN_LOCAL_MODEL,
 } from './models.js';
 
 // The default model configs. We use `base` as the parent for all of our model
@@ -339,6 +340,16 @@ export const DEFAULT_MODEL_CONFIGS: ModelConfigServiceConfig = {
         },
       },
     },
+    {
+      match: { model: QWEN_LOCAL_MODEL },
+      modelConfig: {
+        generateContentConfig: {
+          temperature: 0.7,
+          topP: 0.95,
+          topK: 20,
+        },
+      },
+    },
   ],
   modelDefinitions: {
     // Concrete Models
@@ -435,6 +446,14 @@ export const DEFAULT_MODEL_CONFIGS: ModelConfigServiceConfig = {
       isVisible: true,
       features: { thinking: true, multimodalToolUse: false },
     },
+    [QWEN_LOCAL_MODEL]: {
+      displayName: QWEN_LOCAL_MODEL,
+      tier: 'custom',
+      family: 'qwen',
+      isPreview: false,
+      isVisible: false,
+      features: { thinking: true, multimodalToolUse: false },
+    },
 
     // Aliases
     auto: {
@@ -481,6 +500,9 @@ export const DEFAULT_MODEL_CONFIGS: ModelConfigServiceConfig = {
     },
     'gemma-4-26b-a4b-it': {
       default: 'gemma-4-26b-a4b-it',
+    },
+    [QWEN_LOCAL_MODEL]: {
+      default: QWEN_LOCAL_MODEL,
     },
 
     'gemini-3.1-pro-preview': {

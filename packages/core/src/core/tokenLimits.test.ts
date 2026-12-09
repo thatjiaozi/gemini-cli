@@ -4,12 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import {
   tokenLimit,
   outputTokenLimit,
   DEFAULT_TOKEN_LIMIT,
   DEFAULT_OUTPUT_TOKEN_LIMIT,
+  DEFAULT_LOCAL_TOKEN_LIMIT,
+  DEFAULT_LOCAL_OUTPUT_TOKEN_LIMIT,
+  registerModelTokenLimit,
+  clearRegisteredModelTokenLimits,
 } from './tokenLimits.js';
 import {
   BASE_GEMINI_FLASH_LITE_MODEL,
@@ -93,5 +97,53 @@ describe('outputTokenLimit', () => {
 
   it('should have the correct default output token limit value', () => {
     expect(DEFAULT_OUTPUT_TOKEN_LIMIT).toBe(65_536);
+  });
+});
+
+describe('local and dynamic token limits', () => {
+  afterEach(() => {
+    clearRegisteredModelTokenLimits();
+  });
+
+  it('should return DEFAULT_LOCAL_TOKEN_LIMIT and DEFAULT_LOCAL_OUTPUT_TOKEN_LIMIT for qwen and local models', () => {
+    expect(DEFAULT_LOCAL_TOKEN_LIMIT).toBe(131_072);
+    expect(DEFAULT_LOCAL_OUTPUT_TOKEN_LIMIT).toBe(16_384);
+
+    expect(tokenLimit('qwen')).toBe(131_072);
+    expect(tokenLimit('qwen3-coder')).toBe(131_072);
+    expect(tokenLimit(' Qwen2.5-Coder ')).toBe(131_072);
+    expect(tokenLimit('local-model')).toBe(131_072);
+
+    expect(outputTokenLimit('qwen')).toBe(16_384);
+    expect(outputTokenLimit('qwen3-coder')).toBe(16_384);
+    expect(outputTokenLimit('local-model')).toBe(16_384);
+  });
+
+  it('should respect dynamic overrides via registerModelTokenLimit and reset via clearRegisteredModelTokenLimits', () => {
+    registerModelTokenLimit('qwen', 65_536, 8_192);
+    registerModelTokenLimit('qwen3-coder', 262_144, 32_768);
+    registerModelTokenLimit('custom-local-model', 98_304, 12_288);
+
+    expect(tokenLimit('qwen')).toBe(65_536);
+    expect(tokenLimit(' Qwen ')).toBe(65_536);
+    expect(outputTokenLimit('qwen')).toBe(8_192);
+    expect(outputTokenLimit(' QWEN ')).toBe(8_192);
+
+    expect(tokenLimit('qwen3-coder')).toBe(262_144);
+    expect(outputTokenLimit('qwen3-coder')).toBe(32_768);
+
+    expect(tokenLimit('custom-local-model')).toBe(98_304);
+    expect(outputTokenLimit('custom-local-model')).toBe(12_288);
+
+    clearRegisteredModelTokenLimits();
+
+    expect(tokenLimit('qwen')).toBe(DEFAULT_LOCAL_TOKEN_LIMIT);
+    expect(outputTokenLimit('qwen')).toBe(DEFAULT_LOCAL_OUTPUT_TOKEN_LIMIT);
+    expect(tokenLimit('qwen3-coder')).toBe(DEFAULT_LOCAL_TOKEN_LIMIT);
+    expect(outputTokenLimit('qwen3-coder')).toBe(
+      DEFAULT_LOCAL_OUTPUT_TOKEN_LIMIT,
+    );
+    expect(tokenLimit('custom-local-model')).toBe(DEFAULT_TOKEN_LIMIT);
+    expect(outputTokenLimit('custom-local-model')).toBeUndefined();
   });
 });

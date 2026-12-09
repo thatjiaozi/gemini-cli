@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import process from 'node:process';
+
 export interface ModelResolutionContext {
   useGemini3_1?: boolean;
   useLatestFlashLite?: boolean;
@@ -54,6 +56,8 @@ export interface ModelCapabilityContext {
   hasLatestFlashGAAccess?(): boolean;
   hasLatestFlashLiteGAAccess?(): boolean;
   getHasAccessToPreviewModel?(): boolean;
+  isLocalModelMode?(): boolean;
+  getModel?(): string;
 }
 
 export const PREVIEW_GEMINI_MODEL = 'gemini-3-pro-preview';
@@ -106,6 +110,7 @@ export const PREVIEW_GEMINI_FLASH_LITE_MODEL = 'none';
 
 export const GEMMA_4_31B_IT_MODEL = 'gemma-4-31b-it';
 export const GEMMA_4_26B_A4B_IT_MODEL = 'gemma-4-26b-a4b-it';
+export const QWEN_LOCAL_MODEL = 'qwen';
 
 export const VALID_GEMINI_MODELS = new Set([
   PREVIEW_GEMINI_MODEL,
@@ -126,6 +131,7 @@ export const VALID_GEMINI_MODELS = new Set([
 
   GEMMA_4_31B_IT_MODEL,
   GEMMA_4_26B_A4B_IT_MODEL,
+  QWEN_LOCAL_MODEL,
 ]);
 
 export interface BackendMappingContext {
@@ -210,6 +216,16 @@ export function getAutoModelDescription(
  * @param useLatestFlashLite Whether to use the latest Flash Lite GA model.
  * @returns The resolved concrete model name.
  */
+const LOCAL_MODEL_ALIASES = new Set([
+  '',
+  GEMINI_MODEL_ALIAS_AUTO,
+  GEMINI_MODEL_ALIAS_PRO,
+  GEMINI_MODEL_ALIAS_FLASH,
+  GEMINI_MODEL_ALIAS_FLASH_LITE,
+  PREVIEW_GEMINI_MODEL_AUTO,
+  DEFAULT_GEMINI_MODEL_AUTO,
+]);
+
 export function resolveModel(
   requestedModel: string,
   useGemini3_1: boolean = false,
@@ -225,6 +241,23 @@ export function resolveModel(
     : typeof requestedModel !== 'string'
       ? String(requestedModel ?? '').trim() || ''
       : requestedModel.trim() || '';
+
+  if (config?.isLocalModelMode?.() === true) {
+    if (LOCAL_MODEL_ALIASES.has(normalizedModel)) {
+      const configuredModel = config.getModel?.()?.trim();
+      if (
+        configuredModel &&
+        !LOCAL_MODEL_ALIASES.has(configuredModel) &&
+        !configuredModel.startsWith('gemini-')
+      ) {
+        return configuredModel;
+      }
+      return process.env['GEMINI_LOCAL_MODEL']?.trim() || QWEN_LOCAL_MODEL;
+    }
+    if (!normalizedModel.startsWith('gemini-')) {
+      return normalizedModel;
+    }
+  }
 
   const effectiveUseLatestFlash =
     useLatestFlash || (config?.hasLatestFlashGAAccess?.() ?? false);
@@ -391,6 +424,18 @@ export function resolveClassifierModel(
   useLatestFlash: boolean = false,
   useLatestFlashLite: boolean = false,
 ): string {
+  if (config?.isLocalModelMode?.() === true) {
+    return resolveModel(
+      modelAlias || requestedModel,
+      useGemini3_1,
+      useCustomToolModel,
+      hasAccessToPreview,
+      config,
+      useLatestFlash,
+      useLatestFlashLite,
+    );
+  }
+
   const effectiveUseLatestFlash =
     useLatestFlash || (config?.hasLatestFlashGAAccess?.() ?? false);
   const effectiveUseLatestFlashLite =

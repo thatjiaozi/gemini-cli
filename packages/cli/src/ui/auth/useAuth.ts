@@ -11,6 +11,7 @@ import {
   type Config,
   loadApiKey,
   debugLogger,
+  getLocalOpenAIBaseUrl,
   isAccountSuspendedError,
   ProjectIdRequiredError,
   ChangeAuthRequestedError,
@@ -93,7 +94,14 @@ export const useAuthCommand = (
         return;
       }
 
-      const authType = settings.merged.security.auth.selectedType;
+      const isLocalMode = Boolean(
+        getLocalOpenAIBaseUrl() || config.isLocalModelMode?.(),
+      );
+      const enforcedType = settings.merged.security?.auth?.enforcedType;
+      const authType =
+        isLocalMode && (!enforcedType || enforcedType === AuthType.LOCAL_OPENAI)
+          ? AuthType.LOCAL_OPENAI
+          : settings.merged.security?.auth?.selectedType;
       if (!authType) {
         if (process.env['GEMINI_API_KEY']) {
           onAuthError(

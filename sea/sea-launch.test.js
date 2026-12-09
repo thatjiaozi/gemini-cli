@@ -13,6 +13,7 @@ import {
   getSafeName,
   verifyIntegrity,
   prepareRuntime,
+  applyLocalBinaryDefaults,
   main,
 } from './sea-launch.cjs';
 
@@ -92,7 +93,13 @@ describe('sea-launch', () => {
         return Buffer.from('content');
       });
 
+      const prevLocal = process.env.GEMINI_LOCAL;
       await main(mockGetAsset);
+      if (prevLocal === undefined) {
+        delete process.env.GEMINI_LOCAL;
+      } else {
+        process.env.GEMINI_LOCAL = prevLocal;
+      }
 
       expect(consoleSpy).toHaveBeenCalled();
       expect(exitSpy).toHaveBeenCalled();
@@ -794,6 +801,26 @@ describe('sea-launch', () => {
         value: originalPlatform,
         configurable: true,
       });
+    });
+  });
+
+  describe('applyLocalBinaryDefaults', () => {
+    it('defaults GEMINI_LOCAL=1 when no auth or endpoint env vars are set', () => {
+      const env = {};
+      expect(applyLocalBinaryDefaults(env)).toBe(true);
+      expect(env.GEMINI_LOCAL).toBe('1');
+    });
+
+    it('preserves cloud auth when GEMINI_API_KEY is present', () => {
+      const env = { GEMINI_API_KEY: 'test-key' };
+      expect(applyLocalBinaryDefaults(env)).toBe(false);
+      expect(env.GEMINI_LOCAL).toBeUndefined();
+    });
+
+    it('allows explicit opt-out with GEMINI_LOCAL=0', () => {
+      const env = { GEMINI_LOCAL: '0' };
+      expect(applyLocalBinaryDefaults(env)).toBe(false);
+      expect(env.GEMINI_LOCAL).toBeUndefined();
     });
   });
 });

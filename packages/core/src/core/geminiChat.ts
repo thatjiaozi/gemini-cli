@@ -64,9 +64,12 @@ import { isFunctionResponse } from '../utils/messageInspectors.js';
 import {
   scrubHistory,
   scrubContents,
+  scrubPart,
   INTERRUPTED_RESPONSE_PLACEHOLDER,
   isSyntheticBinaryAckTurn,
 } from '../utils/historyHardening.js';
+import { AuthType } from './contentGenerator.js';
+import { parseThought } from '../utils/thoughtUtils.js';
 export { INTERRUPTED_RESPONSE_PLACEHOLDER };
 import {
   partListUnionToString,
@@ -239,15 +242,15 @@ function validateHistory(history: Array<Content | HistoryTurn>) {
   }
 }
 
-function isToolResponseTurnAt(
-  turns: readonly HistoryTurn[],
+function isToolResponseAt(
+  getContent: (idx: number) => Content | undefined,
   idx: number,
 ): boolean {
-  if (turns[idx]?.content?.role !== 'user') {
+  if (getContent(idx)?.role !== 'user') {
     return false;
   }
   for (let i = idx; i >= 0; i--) {
-    const content = turns[i]?.content;
+    const content = getContent(i);
     if (!content) {
       return false;
     }
@@ -263,6 +266,20 @@ function isToolResponseTurnAt(
     return false;
   }
   return false;
+}
+
+function isToolResponseContentAt(
+  contents: readonly Content[],
+  idx: number,
+): boolean {
+  return isToolResponseAt((i) => contents[i], idx);
+}
+
+function isToolResponseTurnAt(
+  turns: readonly HistoryTurn[],
+  idx: number,
+): boolean {
+  return isToolResponseAt((i) => turns[i]?.content, idx);
 }
 
 /**
@@ -1028,6 +1045,15 @@ export class GeminiChat {
     return binaryParts.length > 0 ? binaryParts : undefined;
   }
 
+  private shouldPreserveThoughtsInHistory(): boolean {
+    const config = this.context?.config;
+    return Boolean(
+      config?.isLocalModelMode?.() ||
+        config?.getContentGeneratorConfig?.()?.authType ===
+          AuthType.LOCAL_OPENAI,
+    );
+  }
+
   private async makeApiCallAndProcessStream(
     modelConfigKey: ModelConfigKey,
     requestHistory: readonly HistoryTurn[],
@@ -1037,10 +1063,13 @@ export class GeminiChat {
     apiHistoryOverride?: Content[],
     isOriginalFunctionResponse: boolean = false,
   ): Promise<AsyncGenerator<GenerateContentResponse>> {
+    const preserveThoughts = this.shouldPreserveThoughtsInHistory();
     // Last mile scrubbing to remove internal tracking properties (e.g. callIndex)
     // before sending to the Gemini API. This whitelists only standard Gemini fields.
     let scrubbedHistory = this.context.config.isContextManagementEnabled()
-      ? scrubHistory([...requestHistory])
+      ? preserveThoughts
+        ? sanitizeHistoryPreservingThoughts([...requestHistory], true)
+        : scrubHistory([...requestHistory])
       : [...requestHistory];
 
     // Always coalesce consecutive roles to prevent 400 Bad Request errors
@@ -1049,7 +1078,9 @@ export class GeminiChat {
     const scrubbedContents = scrubbedHistory.map((h) => h.content);
 
     const requestContents = apiHistoryOverride
-      ? scrubContents(apiHistoryOverride)
+      ? preserveThoughts
+        ? scrubContentsPreservingThoughts(apiHistoryOverride)
+        : scrubContents(apiHistoryOverride)
       : scrubbedContents;
 
     const contentsForPreviewModel =
@@ -1403,17 +1434,24 @@ export class GeminiChat {
     const history = curated
       ? extractCuratedHistory(this.agentHistory.get())
       : [...this.agentHistory.get()];
+    const preserveThoughts = this.shouldPreserveThoughtsInHistory();
 
     if (this.context.config.isContextManagementEnabled()) {
-      return scrubHistory(history);
+      return preserveThoughts
+        ? sanitizeHistoryPreservingThoughts(history, true)
+        : scrubHistory(history);
     }
 
     const model = this.context.config.getModel();
     if (isGemini2Model(model) || supportsModernFeatures(model)) {
-      return coalesceConsecutiveRoles(stripThoughts(history));
+      return preserveThoughts
+        ? sanitizeHistoryPreservingThoughts(history, false)
+        : coalesceConsecutiveRoles(stripThoughts(history));
     }
 
-    return history;
+    return preserveThoughts
+      ? sanitizeHistoryPreservingThoughts(history, false)
+      : history;
   }
 
   /**
@@ -1613,8 +1651,9 @@ export class GeminiChat {
     let finishReason: FinishReason | undefined;
 
     // Buffers to prevent failed stream attempts from polluting telemetry and logs
-    const bufferedThoughts: Array<{ subject: string; description: string }> =
-      [];
+    const preserveThoughts = this.shouldPreserveThoughtsInHistory();
+    let accumulatedThoughtText = '';
+    const rawThoughtBlocks: string[] = [];
     let bufferedUsageMetadata:
       | GenerateContentResponse['usageMetadata']
       | undefined = undefined;
@@ -1671,16 +1710,25 @@ export class GeminiChat {
       if (isValidResponse(chunk)) {
         const content = chunk.candidates?.[0]?.content;
         if (content?.parts) {
-          if (content.parts.some((part) => part.thought)) {
-            // Record thoughts
-            hasThoughts = true;
-            const thought = this.extractThoughtFromContent(content);
-            if (thought) {
-              bufferedThoughts.push(thought);
+          for (const part of content.parts) {
+            if (part.thought) {
+              hasThoughts = true;
+              if (part.text) {
+                if (preserveThoughts) {
+                  accumulatedThoughtText += part.text;
+                } else if (
+                  rawThoughtBlocks.length > 0 &&
+                  !/^\s*\*\*.*?\*\*/s.test(part.text)
+                ) {
+                  rawThoughtBlocks[rawThoughtBlocks.length - 1] += part.text;
+                } else {
+                  rawThoughtBlocks.push(part.text);
+                }
+              }
             }
-          }
-          if (content.parts.some((part) => part.functionCall)) {
-            hasToolCall = true;
+            if (part.functionCall) {
+              hasToolCall = true;
+            }
           }
 
           let localFunctionCallCounter = 0;
@@ -1881,8 +1929,16 @@ export class GeminiChat {
     }
 
     // Flush buffered thoughts from the successful attempt
-    for (const thought of bufferedThoughts) {
-      this.chatRecordingService.recordThought(thought);
+    if (preserveThoughts) {
+      if (accumulatedThoughtText.length > 0) {
+        this.chatRecordingService.recordThought(
+          parseThought(accumulatedThoughtText),
+        );
+      }
+    } else {
+      for (const rawBlock of rawThoughtBlocks) {
+        this.chatRecordingService.recordThought(parseThought(rawBlock));
+      }
     }
 
     // Flush buffered usage metadata and token counts from the successful attempt
@@ -1941,6 +1997,13 @@ export class GeminiChat {
       }
     }
 
+    if (preserveThoughts && accumulatedThoughtText.length > 0) {
+      consolidatedParts.unshift({
+        thought: true,
+        text: accumulatedThoughtText,
+      });
+    }
+
     this.agentHistory.push({
       id,
       content: { role: 'model', parts: consolidatedParts },
@@ -1992,34 +2055,6 @@ export class GeminiChat {
     });
 
     this.chatRecordingService.recordToolCalls(model, toolCallRecords);
-  }
-
-  /**
-   * Extracts thought from thought content.
-   */
-  private extractThoughtFromContent(
-    content: Content,
-  ): { subject: string; description: string } | undefined {
-    if (!content.parts || content.parts.length === 0) {
-      return undefined;
-    }
-
-    const thoughtPart = content.parts[0];
-    if (thoughtPart.text) {
-      // Extract subject and description using the same logic as turn.ts
-      const rawText = thoughtPart.text;
-      const subjectStringMatches = rawText.match(/\*\*(.*?)\*\*/s);
-      const subject = subjectStringMatches
-        ? subjectStringMatches[1].trim()
-        : '';
-      const description = rawText.replace(/\*\*(.*?)\*\*/s, '').trim();
-
-      return {
-        subject,
-        description,
-      };
-    }
-    return undefined;
   }
 }
 
@@ -2297,6 +2332,122 @@ export function stripThoughts(history: HistoryTurn[]): HistoryTurn[] {
         parts: finalParts,
       },
     });
+  }
+  return result;
+}
+
+function scrubPartPreservingThought(part: Part): Part {
+  const scrubbed = scrubPart(part);
+  if (part.thought) {
+    return { ...scrubbed, thought: part.thought };
+  }
+  return scrubbed;
+}
+
+function sanitizeContentPartsPreservingThoughts(
+  content: Content,
+  scrub: boolean,
+): { parts: Part[] | undefined } | null {
+  if (!content.parts) {
+    return scrub ? null : { parts: undefined };
+  }
+
+  if (content.role === 'model' && hasNonThoughtContent(content)) {
+    const keptParts = content.parts.filter(
+      (p) =>
+        p &&
+        !isEmptyTextPart(p) &&
+        (!p.thought || (typeof p.text === 'string' && p.text.length > 0)),
+    );
+    return {
+      parts: scrub ? keptParts.map(scrubPartPreservingThought) : keptParts,
+    };
+  }
+
+  const nonThoughtParts = content.parts.filter(
+    (p) => p && !p.thought && !isEmptyTextPart(p),
+  );
+  if (nonThoughtParts.length === 0) {
+    return null;
+  }
+  return {
+    parts: scrub ? nonThoughtParts.map(scrubPart) : nonThoughtParts,
+  };
+}
+
+function sanitizeHistoryPreservingThoughts(
+  history: readonly HistoryTurn[],
+  scrub: boolean,
+): HistoryTurn[] {
+  const result: HistoryTurn[] = [];
+  for (const turn of history) {
+    const sanitized = sanitizeContentPartsPreservingThoughts(
+      turn.content,
+      scrub,
+    );
+    if (sanitized === null) {
+      if (
+        turn.content.role === 'model' &&
+        !isSyntheticBinaryAckTurn(turn.content) &&
+        isToolResponseTurnAt(result, result.length - 1)
+      ) {
+        result.push({
+          ...turn,
+          content: scrub
+            ? {
+                role: 'model',
+                parts: [{ text: INTERRUPTED_RESPONSE_PLACEHOLDER }],
+              }
+            : {
+                ...turn.content,
+                parts: [{ text: INTERRUPTED_RESPONSE_PLACEHOLDER }],
+              },
+        });
+      }
+      continue;
+    }
+
+    result.push({
+      ...turn,
+      content: scrub
+        ? { role: turn.content.role, parts: sanitized.parts }
+        : { ...turn.content, parts: sanitized.parts },
+    });
+  }
+  return coalesceConsecutiveRoles(result);
+}
+
+function scrubContentsPreservingThoughts(contents: Content[]): Content[] {
+  const result: Content[] = [];
+  for (const content of contents) {
+    const sanitized = sanitizeContentPartsPreservingThoughts(content, true);
+    if (sanitized === null) {
+      if (
+        content.role === 'model' &&
+        !isSyntheticBinaryAckTurn(content) &&
+        isToolResponseContentAt(result, result.length - 1)
+      ) {
+        result.push({
+          role: 'model',
+          parts: [{ text: INTERRUPTED_RESPONSE_PLACEHOLDER }],
+        });
+      }
+      continue;
+    }
+
+    const lastIdx = result.length - 1;
+    const last = result[lastIdx];
+    if (last && last.role === content.role) {
+      result[lastIdx] = {
+        role: last.role,
+        parts: [...(last.parts || []), ...(sanitized.parts || [])],
+      };
+    } else {
+      result.push({
+        role: content.role,
+        parts: sanitized.parts,
+      });
+    }
   }
   return result;
 }

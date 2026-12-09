@@ -338,7 +338,11 @@ export class ClearcutLogger {
   }
 
   static getInstance(config?: Config): ClearcutLogger | undefined {
-    if (config === undefined || !config?.getUsageStatisticsEnabled())
+    if (
+      config === undefined ||
+      !config?.getUsageStatisticsEnabled() ||
+      config.isLocalModelMode?.()
+    )
       return undefined;
     if (!ClearcutLogger.instance) {
       ClearcutLogger.instance = new ClearcutLogger(config);
@@ -2127,7 +2131,7 @@ export class ClearcutLogger {
     if (this.config?.getExperiments()) {
       defaultLogMetadata.push({
         gemini_cli_key: EventMetadataKey.GEMINI_CLI_EXPERIMENT_IDS,
-        value: this.config?.getExperiments()?.experimentIds.toString() ?? 'NA',
+        value: this.config?.getExperiments()?.experimentIds?.toString() ?? 'NA',
       });
     }
     return [...data, ...defaultLogMetadata];

@@ -26,6 +26,7 @@ import {
   isBuildFile,
   extractFilePathFromArgs,
 } from '../utils/buildFileUtils.js';
+import process from 'node:process';
 
 /**
 /**
@@ -467,6 +468,23 @@ export interface ToolParameterSchema {
 }
 
 /**
+ * Checks whether local OpenAI-compatible server env vars are active without
+ * importing contentGenerator.ts (which imports index.ts and creates a circular
+ * dependency with tool subclasses during module initialization).
+ */
+function hasLocalOpenAIBaseUrlEnv(): boolean {
+  if (
+    process.env['GEMINI_LOCAL_URL']?.trim() ||
+    process.env['GEMINI_OPENAI_BASE_URL']?.trim() ||
+    process.env['OPENAI_BASE_URL']?.trim()
+  ) {
+    return true;
+  }
+  const localFlag = process.env['GEMINI_LOCAL']?.trim().toLowerCase();
+  return localFlag === '1' || localFlag === 'true' || localFlag === 'yes';
+}
+
+/**
  * New base class for tools that separates validation from execution.
  * New tools should extend this class.
  */
@@ -525,13 +543,15 @@ export abstract class DeclarativeTool<
     return undefined;
   }
 
-  getSchema(_modelId?: string): FunctionDeclaration {
+  getSchema(modelId?: string): FunctionDeclaration {
+    const isLocalModel =
+      (modelId && /^qwen/i.test(modelId.trim())) || hasLocalOpenAIBaseUrlEnv();
     return {
       name: this.name,
       description: this.description,
-      parametersJsonSchema: this.addWaitForPreviousParameter(
-        this.parameterSchema,
-      ),
+      parametersJsonSchema: isLocalModel
+        ? this.parameterSchema
+        : this.addWaitForPreviousParameter(this.parameterSchema),
     };
   }
 

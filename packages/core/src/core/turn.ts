@@ -27,6 +27,7 @@ import {
   toFriendlyError,
 } from '../utils/errors.js';
 import { InvalidStreamError, type GeminiChat } from './geminiChat.js';
+import { AuthType } from './contentGenerator.js';
 import { parseThought, type ThoughtSummary } from '../utils/thoughtUtils.js';
 import type { ModelConfigKey } from '../services/modelConfigService.js';
 import { getCitations } from '../utils/generateContentResponseUtilities.js';
@@ -266,6 +267,15 @@ export class Turn {
     private readonly prompt_id: string,
   ) {}
 
+  private isLocalModelMode(): boolean {
+    const config = this.chat?.context?.config;
+    return Boolean(
+      config?.isLocalModelMode?.() ||
+        config?.getContentGeneratorConfig?.()?.authType ===
+          AuthType.LOCAL_OPENAI,
+    );
+  }
+
   // The run method yields simpler events suitable for server logic
   async *run(
     modelConfigKey: ModelConfigKey,
@@ -278,6 +288,7 @@ export class Turn {
     } = {},
   ): AsyncGenerator<ServerGeminiStreamEvent> {
     const { displayContent, role = LlmRole.MAIN, apiHistoryOverride } = options;
+    let accumulatedThought = '';
     try {
       // Note: This assumes `sendMessageStream` yields events like
       // { type: StreamEventType.RETRY } or { type: StreamEventType.CHUNK, value: GenerateContentResponse }
@@ -305,6 +316,7 @@ export class Turn {
           this.pendingCitations.clear();
           this.finishReason = undefined;
           this.hasLoggedRagTrace = false;
+          accumulatedThought = '';
           yield { type: GeminiEventType.Retry };
           continue; // Skip to the next event in the stream
         }
@@ -367,9 +379,15 @@ export class Turn {
         const traceId = resp.responseId;
 
         const parts = resp.candidates?.[0]?.content?.parts ?? [];
+        const localModelMode = this.isLocalModelMode();
         for (const part of parts) {
           if (part.thought) {
-            const thought = parseThought(part.text ?? '');
+            let thoughtText = part.text ?? '';
+            if (localModelMode) {
+              accumulatedThought += thoughtText;
+              thoughtText = accumulatedThought;
+            }
+            const thought = parseThought(thoughtText);
             yield {
               type: GeminiEventType.Thought,
               value: thought,

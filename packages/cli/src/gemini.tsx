@@ -17,6 +17,7 @@ import {
   createSessionId,
   logUserPrompt,
   AuthType,
+  getLocalOpenAIBaseUrl,
   UserPromptEvent,
   coreEvents,
   CoreEvent,
@@ -466,6 +467,38 @@ export async function startInteractiveUI(
   );
 }
 
+function isLocalCliMode(argv: cliConfig.CliArgs): boolean {
+  return Boolean(
+    getLocalOpenAIBaseUrl() ||
+      argv.local === true ||
+      (typeof argv.baseUrl === 'string' && argv.baseUrl.trim()) ||
+      (typeof argv.model === 'string' && /^qwen/i.test(argv.model.trim())),
+  );
+}
+
+/**
+ * Applies AuthType.LOCAL_OPENAI in-memory when local mode is active so
+ * interactive and headless flows bypass cloud auth without mutating disk settings.
+ */
+function applyInMemoryLocalAuth(
+  settings: LoadedSettings,
+  argv: cliConfig.CliArgs,
+): AuthType | undefined {
+  const authSettings = settings.merged?.security?.auth;
+  const enforcedType = authSettings?.enforcedType;
+  if (
+    !isLocalCliMode(argv) ||
+    (enforcedType && enforcedType !== AuthType.LOCAL_OPENAI)
+  ) {
+    return authSettings?.selectedType;
+  }
+
+  if (authSettings) {
+    authSettings.selectedType = AuthType.LOCAL_OPENAI;
+  }
+  return AuthType.LOCAL_OPENAI;
+}
+
 export async function main() {
   let config: Config | undefined;
   const cliStartupHandle = startupProfiler.start('cli_startup');
@@ -600,8 +633,9 @@ export async function main() {
 
   // Set a default auth type if one isn't set or is set to a legacy type
   if (
-    !settings.merged.security.auth.selectedType ||
-    settings.merged.security.auth.selectedType === AuthType.LEGACY_CLOUD_SHELL
+    !isLocalCliMode(argv) &&
+    (!settings.merged.security.auth.selectedType ||
+      settings.merged.security.auth.selectedType === AuthType.LEGACY_CLOUD_SHELL)
   ) {
     if (
       process.env['CLOUD_SHELL'] === 'true' ||
@@ -623,6 +657,8 @@ export async function main() {
 
   adminControlsListner.setConfig(partialConfig);
 
+  const effectiveSelectedAuthType = applyInMemoryLocalAuth(settings, argv);
+
   // Refresh auth to fetch remote admin settings from CCPA and before entering
   // the sandbox because the sandbox will interfere with the Oauth2 web
   // redirect.
@@ -630,23 +666,16 @@ export async function main() {
   let initialAuthError: unknown = undefined;
   if (!settings.merged.security.auth.useExternal && !argv.isCommand) {
     try {
-      if (
-        partialConfig.isInteractive() &&
-        settings.merged.security.auth.selectedType
-      ) {
-        const err = await validateAuthMethod(
-          settings.merged.security.auth.selectedType,
-        );
+      if (partialConfig.isInteractive() && effectiveSelectedAuthType) {
+        const err = await validateAuthMethod(effectiveSelectedAuthType);
         if (err) {
           throw new Error(err);
         }
 
-        await partialConfig.refreshAuth(
-          settings.merged.security.auth.selectedType,
-        );
+        await partialConfig.refreshAuth(effectiveSelectedAuthType);
       } else if (!partialConfig.isInteractive()) {
         const authType = await validateNonInteractiveAuth(
-          settings.merged.security.auth.selectedType,
+          effectiveSelectedAuthType,
           settings.merged.security.auth.useExternal,
           partialConfig,
           settings,
@@ -786,6 +815,8 @@ export async function main() {
     });
     loadConfigHandle?.end();
 
+    applyInMemoryLocalAuth(settings, argv);
+
     // Initialize storage immediately after loading config to ensure that
     // storage-related operations (like listing or resuming sessions) have
     // access to the project identifier.
@@ -882,6 +913,15 @@ export async function main() {
     const initAppHandle = startupProfiler.start('initialize_app');
     const initializationResult = await initializeApp(config, settings);
     initAppHandle?.end();
+
+    const enforcedType = settings.merged?.security?.auth?.enforcedType;
+    if (
+      (config.isLocalModelMode?.() || isLocalCliMode(argv)) &&
+      (!enforcedType || enforcedType === AuthType.LOCAL_OPENAI) &&
+      !initializationResult.authError
+    ) {
+      initializationResult.shouldOpenAuthDialog = false;
+    }
 
     import('./services/liteRtServerManager.js')
       .then(({ LiteRtServerManager }) => {

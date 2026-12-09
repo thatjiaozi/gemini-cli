@@ -25,6 +25,7 @@ import {
 } from '../utils/messageInspectors.js';
 import { debugLogger } from '../utils/debugLogger.js';
 import type { AgentLoopContext } from '../config/agent-loop-context.js';
+import { AuthType } from '../core/contentGenerator.js';
 
 const TOOL_CALL_LOOP_THRESHOLD = 5;
 const CONTENT_LOOP_THRESHOLD = 10;
@@ -247,6 +248,15 @@ export class LoopDetectionService {
       : { count: 0 };
   }
 
+  private isLocalModelMode(): boolean {
+    const config = this.context?.config;
+    return Boolean(
+      config?.isLocalModelMode?.() ||
+        config?.getContentGeneratorConfig?.()?.authType ===
+          AuthType.LOCAL_OPENAI,
+    );
+  }
+
   /**
    * Signals the start of a new turn in the conversation.
    *
@@ -275,6 +285,7 @@ export class LoopDetectionService {
     this.turnsInCurrentPrompt++;
 
     if (
+      !this.isLocalModelMode() &&
       this.turnsInCurrentPrompt >= LLM_CHECK_AFTER_TURNS &&
       this.turnsInCurrentPrompt - this.lastCheckTurn >= this.llmCheckInterval
     ) {
@@ -565,6 +576,9 @@ export class LoopDetectionService {
     analysis?: string;
     confirmedByModel?: string;
   }> {
+    if (this.isLocalModelMode()) {
+      return { isLoop: false };
+    }
     const recentHistory = this.context.geminiClient
       .getHistory()
       .slice(-LLM_LOOP_CHECK_HISTORY_COUNT);

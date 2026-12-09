@@ -11,7 +11,10 @@ import {
   tokenLimit,
   outputTokenLimit,
   DEFAULT_TOKEN_LIMIT,
+  DEFAULT_LOCAL_OPENAI_BASE_URL,
   getAuthTypeFromEnv,
+  getLocalOpenAIBaseUrl,
+  discoverLocalModel,
   debugLogger,
 } from '@google/gemini-cli-core';
 import chalk from 'chalk';
@@ -77,6 +80,30 @@ export function getModelListings(
   config: Config,
   settings: LoadedSettings,
 ): ModelListing[] {
+  if (config.isLocalModelMode?.()) {
+    const modelId = config.getActiveModel() || config.getModel();
+    const baseUrl =
+      config.getContentGeneratorConfig?.()?.baseUrl ||
+      getLocalOpenAIBaseUrl() ||
+      DEFAULT_LOCAL_OPENAI_BASE_URL;
+    const inputTokens = tokenLimit(modelId) ?? DEFAULT_TOKEN_LIMIT;
+    const outputTokens = outputTokenLimit(modelId);
+    return [
+      {
+        modelId,
+        id: modelId,
+        name: `${modelId} (local)`,
+        displayName: `${modelId} (local)`,
+        description: `Local OpenAI-compatible model at ${baseUrl}`,
+        tier: 'custom',
+        contextLimits: {
+          inputTokens,
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+        },
+      },
+    ];
+  }
+
   const { availableModels } = buildAvailableModels(config, settings);
 
   return (availableModels ?? []).map((m) => {
@@ -123,7 +150,16 @@ export async function handleList(
   await config.storage.initialize();
 
   const authConfig = settings.merged.security?.auth;
-  const authType = authConfig?.selectedType || getAuthTypeFromEnv();
+  const localUrl = getLocalOpenAIBaseUrl();
+  const authType = localUrl
+    ? AuthType.LOCAL_OPENAI
+    : authConfig?.selectedType || getAuthTypeFromEnv();
+  if (localUrl) {
+    const discovered = await discoverLocalModel(localUrl);
+    if (discovered?.modelId && !options?.argv?.model) {
+      config.setModel(discovered.modelId, true);
+    }
+  }
   const enforcedType = authConfig?.enforcedType;
   if (enforcedType && authType !== enforcedType) {
     const message = authType

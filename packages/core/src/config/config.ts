@@ -19,8 +19,10 @@ import type {
 export type { ConversationRecord };
 import {
   AuthType,
+  DEFAULT_LOCAL_MODEL,
   createContentGenerator,
   createContentGeneratorConfig,
+  getLocalOpenAIBaseUrl,
   type ContentGenerator,
   type ContentGeneratorConfig,
   type VertexAiRoutingConfig,
@@ -485,6 +487,29 @@ export {
 };
 
 export const DEFAULT_TRUNCATE_TOOL_OUTPUT_THRESHOLD = 40_000;
+
+const LOCAL_UTILITY_MODEL_ALIASES = [
+  'classifier',
+  'prompt-completion',
+  'fast-ack-helper',
+  'edit-corrector',
+  'summarizer-default',
+  'summarizer-shell',
+  'web-fetch-fallback',
+  'loop-detection',
+  'loop-detection-double-check',
+  'llm-edit-fixer',
+  'next-speaker-checker',
+  'context-snapshotter',
+  'chat-compression-3-pro',
+  'chat-compression-3-flash',
+  'chat-compression-3.1-flash-lite',
+  'chat-compression-2.5-pro',
+  'chat-compression-2.5-flash',
+  'chat-compression-2.5-flash-lite',
+  'chat-compression-default',
+  'agent-history-provider-summarizer',
+] as const;
 
 export class MCPServerConfig {
   constructor(
@@ -1249,7 +1274,10 @@ export class Config implements McpContext, AgentLoopContext {
         },
       },
     };
-    this.topicUpdateNarration = params.topicUpdateNarration ?? true;
+    const isLocalEnv = Boolean(
+      getLocalOpenAIBaseUrl(params.env ?? process.env),
+    );
+    this.topicUpdateNarration = params.topicUpdateNarration ?? !isLocalEnv;
     this.modelSteering = params.modelSteering ?? false;
     this.injectionService = new InjectionService(() =>
       this.isModelSteeringEnabled(),
@@ -1272,12 +1300,12 @@ export class Config implements McpContext, AgentLoopContext {
     this.loadMemoryFromIncludeDirectories =
       params.loadMemoryFromIncludeDirectories ?? false;
     this.importFormat = params.importFormat ?? 'tree';
-    this.discoveryMaxDirs = params.discoveryMaxDirs ?? 200;
+    this.discoveryMaxDirs = params.discoveryMaxDirs ?? (isLocalEnv ? 40 : 200);
     this.compressionThreshold = params.compressionThreshold;
     this.interactive = params.interactive ?? false;
     this.ptyInfo = params.ptyInfo ?? 'child_process';
     this.trustedFolder = params.trustedFolder;
-    this.directWebFetch = params.directWebFetch ?? false;
+    this.directWebFetch = params.directWebFetch ?? isLocalEnv;
     this.useRipgrep = params.useRipgrep ?? true;
     this.useBackgroundColor = params.useBackgroundColor ?? true;
     this.useAlternateBuffer = params.useAlternateBuffer ?? false;
@@ -1600,7 +1628,8 @@ export class Config implements McpContext, AgentLoopContext {
     // thoughtSignature from Genai to Vertex will fail, we need to strip them
     if (
       this.contentGeneratorConfig?.authType === AuthType.USE_GEMINI &&
-      authMethod !== AuthType.USE_GEMINI
+      authMethod !== AuthType.USE_GEMINI &&
+      authMethod !== AuthType.LOCAL_OPENAI
     ) {
       // Restore the conversation history to the new client
       this.geminiClient.stripThoughtsFromHistory();
@@ -1630,6 +1659,49 @@ export class Config implements McpContext, AgentLoopContext {
     );
     // Only assign to instance properties after successful initialization
     this.contentGeneratorConfig = newContentGeneratorConfig;
+
+    const isLocalAuth =
+      authMethod === AuthType.LOCAL_OPENAI ||
+      this.contentGeneratorConfig.authType === AuthType.LOCAL_OPENAI;
+
+    if (isLocalAuth) {
+      this.setExperiments({ flags: {}, experimentIds: [] });
+      this.experimentsPromise = Promise.resolve(this.experiments);
+
+      const requestTimeoutMs = this.getRequestTimeoutMs();
+      if (requestTimeoutMs !== undefined) {
+        updateGlobalFetchTimeouts(requestTimeoutMs);
+      }
+
+      this.baseLlmClient = new BaseLlmClient(
+        this.contentGenerator,
+        this,
+        authMethod,
+      );
+
+      if (
+        !this.model ||
+        this.model === 'auto' ||
+        this.model.startsWith('auto-') ||
+        this.model === 'pro' ||
+        this.model === 'flash' ||
+        this.model === 'flash-lite' ||
+        this.model.startsWith('gemini-')
+      ) {
+        const localModel =
+          (
+            this.env?.['GEMINI_LOCAL_MODEL'] ??
+            process.env['GEMINI_LOCAL_MODEL']
+          )?.trim() || DEFAULT_LOCAL_MODEL;
+        this.setModel(localModel, true);
+      } else {
+        if (this.getActiveModel() !== this.model) {
+          this.setActiveModel(this.model);
+        }
+        this.registerLocalModelOverrides();
+      }
+      return;
+    }
 
     const codeAssistServer = getCodeAssistServer(this);
     const quotaPromise = codeAssistServer?.projectId
@@ -1856,6 +1928,9 @@ export class Config implements McpContext, AgentLoopContext {
     this.trackerService = undefined;
     this.fallbackOverrides.clear();
     this.modelConfigService.clearRuntimeOverrides();
+    if (this.isLocalModelMode()) {
+      this.registerLocalModelOverrides();
+    }
     this.approvedPlanPath = undefined;
     this.topicState.reset();
     this.skillManager.reset();
@@ -1934,12 +2009,42 @@ export class Config implements McpContext, AgentLoopContext {
     return this.contentGeneratorConfig;
   }
 
+  isLocalModelMode(): boolean {
+    return (
+      this.contentGeneratorConfig?.authType === AuthType.LOCAL_OPENAI ||
+      Boolean(getLocalOpenAIBaseUrl(this.env ?? process.env))
+    );
+  }
+
   getModel(): string {
     return this.model;
   }
 
   getDisableLoopDetection(): boolean {
     return this.disableLoopDetection ?? false;
+  }
+
+  private registerLocalModelOverrides(): void {
+    const activeLocalModel = this.getActiveModel();
+    if (!activeLocalModel) {
+      return;
+    }
+    for (const alias of LOCAL_UTILITY_MODEL_ALIASES) {
+      this.modelConfigService.registerRuntimeModelOverride({
+        match: { model: alias },
+        modelConfig: { model: activeLocalModel },
+      });
+    }
+    this.modelConfigService.registerRuntimeModelOverride({
+      match: { model: activeLocalModel },
+      modelConfig: {
+        generateContentConfig: {
+          temperature: 0.7,
+          topP: 0.95,
+          topK: 20,
+        },
+      },
+    });
   }
 
   setModel(newModel: string, isTemporary: boolean = true): void {
@@ -1951,6 +2056,9 @@ export class Config implements McpContext, AgentLoopContext {
       this.lastEmittedQuotaRemaining = undefined;
       this.lastEmittedQuotaLimit = undefined;
       this.emitQuotaChangedEvent();
+    }
+    if (this.isLocalModelMode()) {
+      this.registerLocalModelOverrides();
     }
     if (this.onModelChange && !isTemporary) {
       this.onModelChange(newModel);
@@ -4114,9 +4222,11 @@ export class Config implements McpContext, AgentLoopContext {
         new ReadBackgroundOutputTool(this, this.messageBus),
       ),
     );
-    maybeRegister(WebSearchTool, () =>
-      registry.registerTool(new WebSearchTool(this, this.messageBus)),
-    );
+    if (!this.isLocalModelMode()) {
+      maybeRegister(WebSearchTool, () =>
+        registry.registerTool(new WebSearchTool(this, this.messageBus)),
+      );
+    }
     maybeRegister(AskUserTool, () =>
       registry.registerTool(new AskUserTool(this.messageBus)),
     );

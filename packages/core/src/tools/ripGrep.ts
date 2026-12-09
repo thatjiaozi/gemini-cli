@@ -40,6 +40,7 @@ import {
   DEFAULT_TOTAL_MAX_MATCHES,
   DEFAULT_SEARCH_TIMEOUT_MS,
 } from './constants.js';
+import { MAX_LINE_LENGTH_TEXT_FILE } from '../utils/constants.js';
 import { RIP_GREP_DEFINITION } from './definitions/coreTools.js';
 import { resolveToolDeclaration } from './definitions/resolver.js';
 import { type GrepMatch, formatGrepResults } from './grep-utils.js';
@@ -162,6 +163,16 @@ export interface RipGrepToolParams {
    * Optional: Maximum number of total matches to return. Use this to limit the overall size of the response. Defaults to 100 if omitted.
    */
   total_max_matches?: number;
+
+  /**
+   * Optional: If true, includes hidden files and directories (dotfiles) in the search.
+   */
+  include_hidden?: boolean;
+
+  /**
+   * Optional: If true, searches binary files as text (--text).
+   */
+  search_binary?: boolean;
 }
 
 class GrepToolInvocation extends BaseToolInvocation<
@@ -285,6 +296,8 @@ class GrepToolInvocation extends BaseToolInvocation<
           after: this.params.after,
           before: this.params.before,
           no_ignore: this.params.no_ignore,
+          include_hidden: this.params.include_hidden,
+          search_binary: this.params.search_binary,
           maxMatches: totalMaxMatches,
           max_matches_per_file: this.params.max_matches_per_file,
           signal: timeoutController.signal,
@@ -385,6 +398,8 @@ class GrepToolInvocation extends BaseToolInvocation<
         fixed_strings: this.params.fixed_strings,
         context: contextLines,
         no_ignore: this.params.no_ignore,
+        include_hidden: this.params.include_hidden,
+        search_binary: this.params.search_binary,
         maxMatches: totalMaxMatches,
         max_matches_per_file: this.params.max_matches_per_file,
         signal,
@@ -418,6 +433,8 @@ class GrepToolInvocation extends BaseToolInvocation<
     after?: number;
     before?: number;
     no_ignore?: boolean;
+    include_hidden?: boolean;
+    search_binary?: boolean;
     maxMatches: number;
     max_matches_per_file?: number;
     signal: AbortSignal;
@@ -434,6 +451,8 @@ class GrepToolInvocation extends BaseToolInvocation<
       after,
       before,
       no_ignore,
+      include_hidden,
+      search_binary,
       maxMatches,
       max_matches_per_file,
     } = options;
@@ -463,6 +482,15 @@ class GrepToolInvocation extends BaseToolInvocation<
     }
     if (no_ignore) {
       rgArgs.push('--no-ignore');
+    }
+    if (include_hidden) {
+      rgArgs.push('--hidden');
+      if (!no_ignore) {
+        rgArgs.push('--glob', '!**/.git/**');
+      }
+    }
+    if (search_binary) {
+      rgArgs.push('--text');
     }
 
     if (max_matches_per_file) {
@@ -566,14 +594,18 @@ class GrepToolInvocation extends BaseToolInvocation<
           }
 
           const relativeFilePath = path.relative(basePath, absoluteFilePath);
+          const rawLineText = String(data.lines.text);
+          const boundedLineText =
+            rawLineText.length > MAX_LINE_LENGTH_TEXT_FILE * 2
+              ? rawLineText.slice(0, MAX_LINE_LENGTH_TEXT_FILE + 100)
+              : rawLineText;
 
           return {
             absolutePath: absoluteFilePath,
             filePath: relativeFilePath || path.basename(absoluteFilePath),
             // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
             lineNumber: data.line_number,
-            // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-            line: data.lines.text.trimEnd(),
+            line: boundedLineText.trimEnd(),
             isContext: json.type === 'context',
           };
         }

@@ -1770,6 +1770,152 @@ describe('RipGrepTool', () => {
       expect(result.llmContent).toContain('... [truncated]');
       expect(result.llmContent).not.toContain(longString);
     });
+
+    it('should pass --hidden and exclude .git when include_hidden is true and preserve non-gitignored dotfiles', async () => {
+      await fs.writeFile(path.join(tempRootDir, '.env'), 'SECRET_KEY=alpha\n');
+      await fs.mkdir(path.join(tempRootDir, '.hidden'), { recursive: true });
+      await fs.writeFile(
+        path.join(tempRootDir, '.hidden', 'config.yml'),
+        'token: beta\n',
+      );
+
+      mockSpawn.mockImplementation(
+        createMockSpawn({
+          outputData:
+            JSON.stringify({
+              type: 'match',
+              data: {
+                path: { text: '.env' },
+                line_number: 1,
+                lines: { text: 'SECRET_KEY=alpha\n' },
+              },
+            }) +
+            '\n' +
+            JSON.stringify({
+              type: 'match',
+              data: {
+                path: { text: '.hidden/config.yml' },
+                line_number: 1,
+                lines: { text: 'token: beta\n' },
+              },
+            }) +
+            '\n',
+          exitCode: 0,
+        }),
+      );
+
+      const invocation = grepTool.build({
+        pattern: 'alpha|beta',
+        include_hidden: true,
+        context: 0,
+      });
+      const result = await invocation.execute({ abortSignal });
+
+      const spawnArgs = mockSpawn.mock.calls[0][1];
+      expect(spawnArgs).toContain('--hidden');
+      const globIdx = spawnArgs.indexOf('--glob');
+      expect(globIdx).not.toBe(-1);
+      expect(spawnArgs).toContain('!**/.git/**');
+      expect(result.llmContent).toContain('File: .env');
+      expect(result.llmContent).toContain('SECRET_KEY=alpha');
+      expect(result.llmContent).toContain(
+        `File: ${path.join('.hidden', 'config.yml')}`,
+      );
+    });
+
+    it('should not add !**/.git/** glob when both include_hidden and no_ignore are true', async () => {
+      mockSpawn.mockImplementation(
+        createMockSpawn({
+          outputData:
+            JSON.stringify({
+              type: 'match',
+              data: {
+                path: { text: '.git/config' },
+                line_number: 1,
+                lines: { text: 'url = origin\n' },
+              },
+            }) + '\n',
+          exitCode: 0,
+        }),
+      );
+
+      await grepTool
+        .build({
+          pattern: 'origin',
+          include_hidden: true,
+          no_ignore: true,
+          context: 0,
+        })
+        .execute({ abortSignal });
+
+      const spawnArgs = mockSpawn.mock.calls[0][1];
+      expect(spawnArgs).toContain('--hidden');
+      expect(spawnArgs).toContain('--no-ignore');
+      expect(spawnArgs).not.toContain('!**/.git/**');
+    });
+
+    it('should pass --text when search_binary is true including during auto-context enrichment', async () => {
+      mockSpawn.mockImplementation(
+        createMockSpawn({
+          outputData:
+            JSON.stringify({
+              type: 'match',
+              data: {
+                path: { text: 'firmware.bin' },
+                line_number: 1,
+                lines: { text: 'ELF_MAGIC_MARKER\n' },
+              },
+            }) + '\n',
+          exitCode: 0,
+        }),
+      );
+
+      const result = await grepTool
+        .build({
+          pattern: 'ELF_MAGIC_MARKER',
+          search_binary: true,
+          include_hidden: true,
+        })
+        .execute({ abortSignal });
+
+      expect(mockSpawn).toHaveBeenCalledTimes(2);
+      expect(mockSpawn.mock.calls[0][1]).toContain('--text');
+      expect(mockSpawn.mock.calls[0][1]).toContain('--hidden');
+      // Auto-context enrichment call must also forward --text and --hidden
+      expect(mockSpawn.mock.calls[1][1]).toContain('--text');
+      expect(mockSpawn.mock.calls[1][1]).toContain('--hidden');
+      expect(result.llmContent).toContain('ELF_MAGIC_MARKER');
+    });
+
+    it('should guard memory in parseRipgrepJsonLine for multi-kilobyte binary lines', async () => {
+      const hugePadding = 'X'.repeat(50_000);
+      mockSpawn.mockImplementation(
+        createMockSpawn({
+          outputData:
+            JSON.stringify({
+              type: 'match',
+              data: {
+                path: { text: 'huge.bin' },
+                line_number: 1,
+                lines: { text: `NEEDLE_${hugePadding}\n` },
+              },
+            }) + '\n',
+          exitCode: 0,
+        }),
+      );
+
+      const result = await grepTool
+        .build({
+          pattern: 'NEEDLE',
+          search_binary: true,
+          context: 0,
+        })
+        .execute({ abortSignal });
+
+      expect(result.llmContent).toContain('NEEDLE_');
+      expect(result.llmContent).toContain('... [truncated]');
+      expect(String(result.llmContent).length).toBeLessThan(3000);
+    });
   });
 });
 

@@ -288,7 +288,9 @@ export class AgentRegistry {
 
   private loadBuiltInAgents(): void {
     this.registerLocalAgent(CodebaseInvestigatorAgent(this.config));
-    this.registerLocalAgent(CliHelpAgent(this.config));
+    if (this.config.isLocalModelMode?.() !== true) {
+      this.registerLocalAgent(CliHelpAgent(this.config));
+    }
     this.registerLocalAgent(GeneralistAgent(this.config));
 
     // Register the browser agent if enabled in settings.

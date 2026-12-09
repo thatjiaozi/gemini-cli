@@ -33,6 +33,7 @@ import { ResourceRegistry } from '../resources/resource-registry.js';
 import { ToolRegistry } from '../tools/tool-registry.js';
 import { LSTool } from '../tools/ls.js';
 import { ReadFileTool } from '../tools/read-file.js';
+import { BinaryInspectTool } from '../tools/binary-inspect.js';
 import { ReadMcpResourceTool } from '../tools/read-mcp-resource.js';
 import { ListMcpResourcesTool } from '../tools/list-mcp-resources.js';
 import { GrepTool } from '../tools/grep.js';
@@ -4161,6 +4162,9 @@ export class Config implements McpContext, AgentLoopContext {
     );
     maybeRegister(ReadFileTool, () =>
       registry.registerTool(new ReadFileTool(this, this.messageBus)),
+    );
+    maybeRegister(BinaryInspectTool, () =>
+      registry.registerTool(new BinaryInspectTool(this, this.messageBus)),
     );
 
     if (this.getUseRipgrep()) {

@@ -24,6 +24,8 @@ import {
   UPDATE_TOPIC_TOOL_NAME,
   ENTER_PLAN_MODE_TOOL_NAME,
   EXIT_PLAN_MODE_TOOL_NAME,
+  ACTIVATE_SKILL_TOOL_NAME,
+  ASK_USER_TOOL_NAME,
 } from './tool-names.js';
 import { DiscoveredMCPTool } from './mcp-tool.js';
 import {
@@ -870,6 +872,60 @@ describe('ToolRegistry', () => {
       expect(toolRegistry.getAllToolNames()).toContain(
         EXIT_PLAN_MODE_TOOL_NAME,
       );
+    });
+  });
+
+  describe('local model mode pruning', () => {
+    it('excludes activate_skill when no skills exist and ask_user when non-interactive in local mode', () => {
+      const activateSkillTool = new MockTool({
+        name: ACTIVATE_SKILL_TOOL_NAME,
+      });
+      const askUserTool = new MockTool({ name: ASK_USER_TOOL_NAME });
+      toolRegistry.registerTool(activateSkillTool);
+      toolRegistry.registerTool(askUserTool);
+
+      vi.spyOn(config, 'isLocalModelMode').mockReturnValue(true);
+      vi.spyOn(config, 'getSkillManager').mockReturnValue({
+        getSkills: () => [],
+      } as any);
+      vi.spyOn(config, 'isInteractive').mockReturnValue(false);
+      mockConfigGetExcludedTools.mockReturnValue(new Set());
+
+      expect(toolRegistry.getAllToolNames()).not.toContain(
+        ACTIVATE_SKILL_TOOL_NAME,
+      );
+      expect(toolRegistry.getAllToolNames()).not.toContain(ASK_USER_TOOL_NAME);
+
+      vi.spyOn(config, 'getSkillManager').mockReturnValue({
+        getSkills: () => [{ name: 'test-skill' }],
+      } as any);
+      vi.spyOn(config, 'isInteractive').mockReturnValue(true);
+
+      expect(toolRegistry.getAllToolNames()).toContain(
+        ACTIVATE_SKILL_TOOL_NAME,
+      );
+      expect(toolRegistry.getAllToolNames()).toContain(ASK_USER_TOOL_NAME);
+    });
+
+    it('keeps activate_skill and ask_user active outside local mode', () => {
+      const activateSkillTool = new MockTool({
+        name: ACTIVATE_SKILL_TOOL_NAME,
+      });
+      const askUserTool = new MockTool({ name: ASK_USER_TOOL_NAME });
+      toolRegistry.registerTool(activateSkillTool);
+      toolRegistry.registerTool(askUserTool);
+
+      vi.spyOn(config, 'isLocalModelMode').mockReturnValue(false);
+      vi.spyOn(config, 'getSkillManager').mockReturnValue({
+        getSkills: () => [],
+      } as any);
+      vi.spyOn(config, 'isInteractive').mockReturnValue(false);
+      mockConfigGetExcludedTools.mockReturnValue(new Set());
+
+      expect(toolRegistry.getAllToolNames()).toContain(
+        ACTIVATE_SKILL_TOOL_NAME,
+      );
+      expect(toolRegistry.getAllToolNames()).toContain(ASK_USER_TOOL_NAME);
     });
   });
 

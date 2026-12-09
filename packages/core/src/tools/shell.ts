@@ -118,6 +118,7 @@ export interface ShellToolParams {
   dir_path?: string;
   is_background?: boolean;
   delay_ms?: number;
+  timeout_ms?: number;
   [PARAM_ADDITIONAL_PERMISSIONS]?: SandboxPermissions;
 }
 
@@ -814,6 +815,8 @@ export class ShellToolInvocation extends BaseToolInvocation<
     const timeoutMs = this.context.config.getShellToolInactivityTimeout();
     const timeoutController = new AbortController();
     let timeoutTimer: NodeJS.Timeout | undefined;
+    let wallClockTimer: NodeJS.Timeout | undefined;
+    let wallClockTimedOut = false;
     let trailingFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
     // Handle signal combination manually to avoid TS issues or runtime missing features
@@ -919,6 +922,12 @@ export class ShellToolInvocation extends BaseToolInvocation<
 
       // Start timeout
       resetTimeout();
+      if (this.params.timeout_ms !== undefined && !this.params.is_background) {
+        wallClockTimer = setTimeout(() => {
+          wallClockTimedOut = true;
+          timeoutController.abort();
+        }, this.params.timeout_ms);
+      }
 
       const { result: resultPromise, pid } =
         await ShellExecutionService.execute(
@@ -1136,9 +1145,11 @@ export class ShellToolInvocation extends BaseToolInvocation<
       let timeoutMessage = '';
       if (result.aborted) {
         if (timeoutController.signal.aborted) {
-          timeoutMessage = `Command was automatically cancelled because it exceeded the timeout of ${(
-            timeoutMs / 60000
-          ).toFixed(1)} minutes without output.`;
+          timeoutMessage = wallClockTimedOut
+            ? `Command was automatically cancelled because it exceeded the requested wall-clock timeout of ${this.params.timeout_ms}ms.`
+            : `Command was automatically cancelled because it exceeded the timeout of ${(
+                timeoutMs / 60000
+              ).toFixed(1)} minutes without output.`;
           llmContent = timeoutMessage;
         } else {
           llmContent =
@@ -1384,7 +1395,11 @@ export class ShellToolInvocation extends BaseToolInvocation<
             },
           }
         : {};
-      if (summarizeConfig && summarizeConfig[SHELL_TOOL_NAME]) {
+      if (
+        summarizeConfig &&
+        summarizeConfig[SHELL_TOOL_NAME] &&
+        this.context.config.isLocalModelMode?.() !== true
+      ) {
         const summary = await summarizeToolOutput(
           this.context.config,
           { model: 'summarizer-shell' },
@@ -1423,6 +1438,7 @@ export class ShellToolInvocation extends BaseToolInvocation<
       };
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (wallClockTimer) clearTimeout(wallClockTimer);
       if (trailingFlushTimer) {
         clearTimeout(trailingFlushTimer);
         trailingFlushTimer = null;
@@ -1488,6 +1504,17 @@ export class ShellTool extends BaseDeclarativeTool<
   ): string | null {
     if (!params.command.trim()) {
       return 'Command cannot be empty.';
+    }
+
+    if (params.timeout_ms !== undefined) {
+      if (
+        typeof params.timeout_ms !== 'number' ||
+        !Number.isInteger(params.timeout_ms) ||
+        params.timeout_ms < 100 ||
+        params.timeout_ms > 3_600_000
+      ) {
+        return 'timeout_ms must be an integer between 100 and 3600000.';
+      }
     }
 
     if (params.dir_path) {

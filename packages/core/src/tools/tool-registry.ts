@@ -35,6 +35,8 @@ import {
   getToolAliases,
   WRITE_FILE_TOOL_NAME,
   EDIT_TOOL_NAME,
+  ACTIVATE_SKILL_TOOL_NAME,
+  ASK_USER_TOOL_NAME,
   UPDATE_TOPIC_TOOL_NAME,
   ENTER_PLAN_MODE_TOOL_NAME,
   EXIT_PLAN_MODE_TOOL_NAME,
@@ -626,6 +628,21 @@ export class ToolRegistry {
     ) {
       const mcpManager = this.config.getMcpClientManager();
       if (!mcpManager || mcpManager.getAllResources().length === 0) {
+        return false;
+      }
+    }
+
+    if (this.config.isLocalModelMode?.() === true) {
+      if (
+        tool.name === ACTIVATE_SKILL_TOOL_NAME &&
+        (this.config.getSkillManager?.()?.getSkills?.()?.length ?? 0) === 0
+      ) {
+        return false;
+      }
+      if (
+        tool.name === ASK_USER_TOOL_NAME &&
+        this.config.isInteractive?.() === false
+      ) {
         return false;
       }
     }

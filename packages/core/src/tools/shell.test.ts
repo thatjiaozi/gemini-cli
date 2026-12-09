@@ -2440,4 +2440,132 @@ EOF`;
       expect(result.error).toBeUndefined();
     });
   });
+
+  describe('wall-clock timeout_ms and local mode behavior', () => {
+    it('validates timeout_ms bounds and integer requirement', () => {
+      expect(() =>
+        shellTool.build({ command: 'echo ok', timeout_ms: 100 }),
+      ).not.toThrow();
+      expect(() =>
+        shellTool.build({ command: 'echo ok', timeout_ms: 3_600_000 }),
+      ).not.toThrow();
+      expect(() =>
+        shellTool.build({ command: 'echo ok', timeout_ms: 99 }),
+      ).toThrow('timeout_ms must be an integer between 100 and 3600000.');
+      expect(() =>
+        shellTool.build({ command: 'echo ok', timeout_ms: 0 }),
+      ).toThrow('timeout_ms must be an integer between 100 and 3600000.');
+      expect(() =>
+        shellTool.build({ command: 'echo ok', timeout_ms: 3_600_001 }),
+      ).toThrow('timeout_ms must be an integer between 100 and 3600000.');
+      expect(() =>
+        shellTool.build({ command: 'echo ok', timeout_ms: 250.5 }),
+      ).toThrow('timeout_ms must be an integer between 100 and 3600000.');
+    });
+
+    it('cancels a noisy command when wall-clock timeout_ms is exceeded even while output keeps arriving', async () => {
+      vi.useFakeTimers();
+      try {
+        // Large inactivity timeout so only wall-clock timeout_ms can fire
+        (mockConfig.getShellToolInactivityTimeout as Mock).mockReturnValue(
+          60_000,
+        );
+
+        let capturedCombinedSignal: AbortSignal | undefined;
+        mockShellExecutionService.mockImplementation(
+          (
+            cmd: string,
+            _cwd: string,
+            callback: (event: ShellOutputEvent) => void,
+            combinedSignal: AbortSignal,
+          ) => {
+            mockShellOutputCallback = callback;
+            capturedCombinedSignal = combinedSignal;
+            const match = cmd.match(/_bgpids_file=([^\r\n]+)/);
+            if (match) {
+              extractedTmpFile = match[1].replace(/['"]/g, '');
+            }
+            return {
+              pid: 12345,
+              result: new Promise((resolve) => {
+                resolveExecutionPromise = resolve;
+                combinedSignal.addEventListener(
+                  'abort',
+                  () => {
+                    resolve({
+                      output: 'tick\ntick\n',
+                      rawOutput: Buffer.from('tick\ntick\n'),
+                      exitCode: null,
+                      signal: 'SIGTERM',
+                      error: null,
+                      aborted: true,
+                      pid: 12345,
+                      executionMethod: 'child_process',
+                    });
+                  },
+                  { once: true },
+                );
+              }),
+            };
+          },
+        );
+
+        const invocation = shellTool.build({
+          command: 'while true; do echo tick; sleep 0.2; done',
+          timeout_ms: 1000,
+        });
+        const promise = invocation.execute({
+          abortSignal: new AbortController().signal,
+        });
+
+        // Emit output at 400ms and 800ms (resets inactivity timer, should NOT reset wall-clock timer)
+        await vi.advanceTimersByTimeAsync(400);
+        mockShellOutputCallback({ type: 'data', chunk: 'tick\n' });
+        expect(capturedCombinedSignal?.aborted).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(400);
+        mockShellOutputCallback({ type: 'data', chunk: 'tick\n' });
+        expect(capturedCombinedSignal?.aborted).toBe(false);
+
+        // Reaching 1000ms wall-clock triggers cancellation
+        await vi.advanceTimersByTimeAsync(200);
+        expect(capturedCombinedSignal?.aborted).toBe(true);
+
+        const result = await promise;
+        expect(result.llmContent).toContain(
+          'Command was automatically cancelled because it exceeded the requested wall-clock timeout of 1000ms.',
+        );
+        expect(result.llmContent).toContain('tick');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('skips summarizeToolOutput in local model mode to preserve single-slot KV cache', async () => {
+      (mockConfig.getSummarizeToolOutputConfig as Mock).mockReturnValue({
+        [SHELL_TOOL_NAME]: { tokenBudget: 1000 },
+      });
+      (mockConfig as unknown as Record<string, unknown>)['isLocalModelMode'] =
+        vi.fn(() => true);
+
+      const invocation = shellTool.build({ command: 'ls -la' });
+      const promise = invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+      resolveExecutionPromise({
+        output: 'raw shell output',
+        rawOutput: Buffer.from('raw shell output'),
+        exitCode: 0,
+        signal: null,
+        error: null,
+        aborted: false,
+        pid: 12345,
+        executionMethod: 'child_process',
+      });
+
+      const result = await promise;
+      expect(summarizer.summarizeToolOutput).not.toHaveBeenCalled();
+      expect(result.llmContent).toContain('raw shell output');
+    });
+  });
 });

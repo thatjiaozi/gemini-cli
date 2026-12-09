@@ -824,4 +824,164 @@ describe('ReadFileTool', () => {
       }
     });
   });
+
+  describe('show_line_numbers and local binary triage', () => {
+    beforeEach(async () => {
+      const { discoverJitContext } = await import('./jit-context.js');
+      vi.mocked(discoverJitContext).mockResolvedValue('');
+    });
+
+    it('prefixes 1-based padded line numbers when show_line_numbers is true', async () => {
+      const filePath = path.join(tempRootDir, 'numbered.txt');
+      const lines = Array.from({ length: 12 }, (_, i) => `Line ${i + 1}`);
+      await fsp.writeFile(filePath, lines.join('\n'), 'utf-8');
+
+      const invocation = tool.build({
+        file_path: filePath,
+        start_line: 8,
+        end_line: 11,
+        show_line_numbers: true,
+      });
+      const result = await invocation.execute({ abortSignal });
+
+      expect(result.llmContent).toContain(' 8 | Line 8');
+      expect(result.llmContent).toContain(' 9 | Line 9');
+      expect(result.llmContent).toContain('10 | Line 10');
+      expect(result.llmContent).toContain('11 | Line 11');
+    });
+
+    it.each([
+      {
+        name: 'ELF',
+        file: 'app.elf',
+        bytes: Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]),
+        expectedFormat: 'ELF',
+        expectedHex: '7f 45 4c 46 02 01 01 00',
+      },
+      {
+        name: 'PE/MZ',
+        file: 'app.exe',
+        bytes: Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]),
+        expectedFormat: 'PE/MZ',
+        expectedHex: '4d 5a 90 00 03 00 00 00',
+      },
+      {
+        name: 'Mach-O',
+        file: 'app.macho',
+        bytes: Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x07, 0x00, 0x00, 0x01]),
+        expectedFormat: 'Mach-O',
+        expectedHex: 'cf fa ed fe 07 00 00 01',
+      },
+      {
+        name: 'SQLite',
+        file: 'data.sqlite',
+        bytes: Buffer.concat([
+          Buffer.from('SQLite format 3\0', 'ascii'),
+          Buffer.from([0x10, 0x00, 0x01, 0x01]),
+        ]),
+        expectedFormat: 'SQLite',
+        expectedHex: '53 51 4c 69 74 65 20 66 6f 72 6d 61 74 20 33 00',
+      },
+      {
+        name: 'ZIP/JAR',
+        file: 'archive.jar',
+        bytes: Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]),
+        expectedFormat: 'ZIP/JAR',
+        expectedHex: '50 4b 03 04 14 00 00 00',
+      },
+      {
+        name: 'GZIP',
+        file: 'blob.gz',
+        bytes: Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]),
+        expectedFormat: 'GZIP',
+        expectedHex: '1f 8b 08 00 00 00 00 00',
+      },
+      {
+        name: 'unknown',
+        file: 'raw.bin',
+        bytes: Buffer.from([0x00, 0xff, 0x00, 0xff]),
+        expectedFormat: 'unknown',
+        expectedHex: '00 ff 00 ff',
+      },
+    ])(
+      'returns binary triage preview with magic ($name) in local model mode',
+      async ({ file, bytes, expectedFormat, expectedHex }) => {
+        const binPath = path.join(tempRootDir, file);
+        await fsp.writeFile(binPath, bytes);
+
+        const localConfig = {
+          getFileService: () => new FileDiscoveryService(tempRootDir),
+          getFileSystemService: () => new StandardFileSystemService(),
+          getTargetDir: () => tempRootDir,
+          getWorkspaceContext: () => createMockWorkspaceContext(tempRootDir),
+          getFileFilteringOptions: () => ({
+            respectGitIgnore: true,
+            respectGeminiIgnore: true,
+          }),
+          storage: {
+            getProjectTempDir: () => path.join(tempRootDir, '.temp'),
+          },
+          isInteractive: () => false,
+          isLocalModelMode: () => true,
+          isPathAllowed: (absolutePath: string) =>
+            createMockWorkspaceContext(tempRootDir).isPathWithinWorkspace(
+              absolutePath,
+            ),
+          validatePathAccess: (absolutePath: string) =>
+            createMockWorkspaceContext(tempRootDir).isPathWithinWorkspace(
+              absolutePath,
+            )
+              ? null
+              : 'Path not in workspace',
+        } as unknown as Config;
+
+        const localReadTool = new ReadFileTool(
+          localConfig,
+          createMockMessageBus(),
+        );
+        const result = await localReadTool
+          .build({ file_path: binPath })
+          .execute({ abortSignal });
+
+        expect(result.llmContent).toBe(
+          `Cannot display raw text of binary file: ${file} (${bytes.length} bytes, detected: ${expectedFormat}, magic: ${expectedHex}). Use 'binary_inspect' on this file to inspect headers, security mitigations, sections, symbols, disassembly, strings, or hexdump.`,
+        );
+      },
+    );
+
+    it('keeps default binary message when isLocalModelMode returns false', async () => {
+      const binPath = path.join(tempRootDir, 'binary.bin');
+      await fsp.writeFile(binPath, Buffer.from([0x00, 0xff, 0x00, 0xff]));
+
+      const nonLocalConfig = {
+        getFileService: () => new FileDiscoveryService(tempRootDir),
+        getFileSystemService: () => new StandardFileSystemService(),
+        getTargetDir: () => tempRootDir,
+        getWorkspaceContext: () => createMockWorkspaceContext(tempRootDir),
+        getFileFilteringOptions: () => ({
+          respectGitIgnore: true,
+          respectGeminiIgnore: true,
+        }),
+        storage: {
+          getProjectTempDir: () => path.join(tempRootDir, '.temp'),
+        },
+        isInteractive: () => false,
+        isLocalModelMode: () => false,
+        isPathAllowed: () => true,
+        validatePathAccess: () => null,
+      } as unknown as Config;
+
+      const nonLocalTool = new ReadFileTool(
+        nonLocalConfig,
+        createMockMessageBus(),
+      );
+      const result = await nonLocalTool
+        .build({ file_path: binPath })
+        .execute({ abortSignal });
+
+      expect(result.llmContent).toBe(
+        'Cannot display content of binary file: binary.bin',
+      );
+    });
+  });
 });

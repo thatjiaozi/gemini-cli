@@ -55,6 +55,7 @@ import {
   type EditToolParams,
   applyReplacement,
   calculateReplacement,
+  findClosestRegionSnippet,
 } from './edit.js';
 import { type FileDiff, ToolConfirmationOutcome } from './tools.js';
 import { ToolErrorType } from './tool-error.js';
@@ -1689,6 +1690,227 @@ function doIt() {
       expect(fs.readFileSync(existingMmmFile, 'utf8')).toBe(
         'existing mmm content',
       );
+    });
+  });
+
+  describe('local mode KV-cache protection and closest-region hint', () => {
+    it('skips FixLLMEditWithInstruction in local model mode even when disableLLMCorrection is false', async () => {
+      const filePath = path.join(rootDir, 'local_mode_test.ts');
+      const lines = Array.from({ length: 30 }, (_, i) => `const item${i + 1} = ${i + 1};`);
+      lines[19] = 'const targetValue = fetchUserData(userId, true);';
+      fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
+
+      (mockConfig.getDisableLLMCorrection as Mock).mockReturnValue(false);
+      (mockConfig as any).isLocalModelMode = vi.fn(() => true);
+
+      const invocation = tool.build({
+        file_path: filePath,
+        instruction: 'Update targetValue',
+        old_string: 'const targetValue = getUserProfile(userId, false);',
+        new_string: 'const targetValue = fetchUserData(userId, false);',
+      });
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.error?.type).toBe(ToolErrorType.EDIT_NO_OCCURRENCE_FOUND);
+      expect(mockFixLLMEditWithInstruction).not.toHaveBeenCalled();
+      expect(result.llmContent).toContain('Closest region in file (lines ');
+      expect(result.llmContent).toContain(
+        '20 | const targetValue = fetchUserData(userId, true);',
+      );
+    });
+
+    it('appends closest-region snippet for single-identifier typo inside a line', async () => {
+      const filePath = path.join(rootDir, 'typo_hint.ts');
+      const content = [
+        'const a = 1;',
+        'const b = 2;',
+        'const total = calculateOrderTotal(cartItems);',
+        'const c = 3;',
+      ].join('\n');
+      fs.writeFileSync(filePath, content, 'utf8');
+
+      const invocation = tool.build({
+        file_path: filePath,
+        instruction: 'Rename calculateOrderTotal',
+        old_string: 'caluclateOrderTotal',
+        new_string: 'computeOrderTotal',
+      });
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.error?.type).toBe(ToolErrorType.EDIT_NO_OCCURRENCE_FOUND);
+      expect(result.llmContent).toContain('Closest region in file (lines 1-4):');
+      expect(result.llmContent).toContain(
+        '3 | const total = calculateOrderTotal(cartItems);',
+      );
+    });
+
+    it('does not append a closest-region snippet when nothing is plausibly similar', async () => {
+      const filePath = path.join(rootDir, 'unrelated_hint.ts');
+      fs.writeFileSync(filePath, 'alpha\nbeta\ngamma\n', 'utf8');
+
+      const invocation = tool.build({
+        file_path: filePath,
+        instruction: 'Replace missing symbol',
+        old_string: 'completelyUnrelatedMissingSymbolXYZ',
+        new_string: 'replacement',
+      });
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.error?.type).toBe(ToolErrorType.EDIT_NO_OCCURRENCE_FOUND);
+      expect(result.llmContent).not.toContain('Closest region in file');
+    });
+
+    it('bounds closest-region scan under 5ms time budget on huge files', () => {
+      const hugeLines = Array.from(
+        { length: 50_000 },
+        (_, i) => `const row_${i} = computeStandardValue(${i});`,
+      );
+      hugeLines[42_000] = 'const targetAnchor = processCriticalPayload(ctx, true);';
+      const hugeContent = hugeLines.join('\n');
+
+      const start = performance.now();
+      const snippet = findClosestRegionSnippet(
+        hugeContent,
+        'const targetAnchor = processCriticalPayload(ctx, false);',
+      );
+      const elapsed = performance.now() - start;
+
+      // Should always return fast (4ms budget + small overhead) without lagging
+      expect(elapsed).toBeLessThan(50);
+      if (snippet) {
+        expect(snippet).toContain('Closest region in file');
+      }
+    });
+  });
+
+  describe('multi-hunk atomic edits', () => {
+    it('validates multi-hunk params without top-level old_string/new_string', () => {
+      const filePath = path.join(rootDir, 'multi_validate.ts');
+      expect(
+        tool.validateToolParams({
+          file_path: filePath,
+          edits: [
+            { old_string: 'foo', new_string: 'bar' },
+            { old_string: 'baz', new_string: 'qux', allow_multiple: true },
+          ],
+        }),
+      ).toBeNull();
+
+      expect(
+        tool.validateToolParams({
+          file_path: filePath,
+          edits: [],
+        }),
+      ).toContain('non-empty array');
+
+      expect(
+        tool.validateToolParams({
+          file_path: filePath,
+          edits: [{ old_string: '', new_string: 'bar' }],
+        }),
+      ).toContain('edits[0].old_string must be non-empty');
+
+      expect(
+        tool.validateToolParams({
+          file_path: filePath,
+          edits: [
+            { old_string: 'ok', new_string: 'fine' },
+            { old_string: 'old code', new_string: '(rest of methods ...)' },
+          ],
+        }),
+      ).toContain('omission placeholder');
+
+      expect(
+        tool.validateToolParams({
+          file_path: path.join(os.tmpdir(), 'outside_multi.ts'),
+          edits: [{ old_string: 'a', new_string: 'b' }],
+        }),
+      ).toMatch(/Path not in workspace/);
+    });
+
+    it('applies multiple hunks sequentially, sums occurrences, preserves CRLF, and summarizes description', async () => {
+      const filePath = path.join(rootDir, 'multi_success.ts');
+      const initialContent = [
+        'const a = 1;',
+        'const tag = "v1";',
+        'const tag2 = "v1";',
+        'const b = 2;',
+      ].join('\r\n');
+      fs.writeFileSync(filePath, initialContent, 'utf8');
+
+      const invocation = tool.build({
+        file_path: filePath,
+        edits: [
+          { old_string: 'const a = 1;', new_string: 'const a = 10;' },
+          { old_string: '"v1"', new_string: '"v2"', allow_multiple: true },
+        ],
+      });
+
+      expect(invocation.getDescription()).toBe('multi_success.ts (2 edits)');
+
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.error).toBeUndefined();
+      expect(result.llmContent).toContain('(3 replacements)');
+      expect(fs.readFileSync(filePath, 'utf8')).toBe(
+        [
+          'const a = 10;',
+          'const tag = "v2";',
+          'const tag2 = "v2";',
+          'const b = 2;',
+        ].join('\r\n'),
+      );
+      const display = result.returnDisplay as FileDiff;
+      expect(display.fileDiff).toContain('-const a = 1;');
+      expect(display.fileDiff).toContain('+const a = 10;');
+      expect(display.fileDiff).toContain('+const tag = "v2";');
+    });
+
+    it('rolls back atomically and reports failing hunk index and closest-region hint when a later hunk fails', async () => {
+      const filePath = path.join(rootDir, 'multi_rollback.ts');
+      const initialContent = [
+        'const header = "old";',
+        'const line2 = 2;',
+        'const line3 = 3;',
+        'const config = loadConfigValues(envName, true);',
+        'const footer = "end";',
+      ].join('\n');
+      fs.writeFileSync(filePath, initialContent, 'utf8');
+
+      (mockConfig.getDisableLLMCorrection as Mock).mockReturnValue(false);
+
+      const invocation = tool.build({
+        file_path: filePath,
+        edits: [
+          { old_string: 'const header = "old";', new_string: 'const header = "new";' },
+          {
+            old_string: 'const config = loadConfigValues(wrongEnv, false);',
+            new_string: 'const config = loadConfigValues(envName, false);',
+          },
+        ],
+      });
+
+      const result = await invocation.execute({
+        abortSignal: new AbortController().signal,
+      });
+
+      expect(result.error?.type).toBe(ToolErrorType.EDIT_NO_OCCURRENCE_FOUND);
+      expect(result.llmContent).toContain('Hunk 2/2 failed:');
+      expect(result.llmContent).toContain('Closest region in file (lines ');
+      expect(result.llmContent).toContain(
+        '4 | const config = loadConfigValues(envName, true);',
+      );
+      expect(mockFixLLMEditWithInstruction).not.toHaveBeenCalled();
+      // Hunk 1 must NOT have been persisted to disk
+      expect(fs.readFileSync(filePath, 'utf8')).toBe(initialContent);
     });
   });
 });

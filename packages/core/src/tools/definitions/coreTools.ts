@@ -13,6 +13,7 @@ import type { ToolDefinition, CoreToolSet } from './types.js';
 import { getToolFamily } from './modelFamilyService.js';
 import { DEFAULT_LEGACY_SET } from './model-family-sets/default-legacy.js';
 import { GEMINI_3_SET } from './model-family-sets/gemini-3.js';
+import { LOCAL_SET } from './model-family-sets/local.js';
 import {
   getShellDeclaration,
   getExitPlanModeDeclaration,
@@ -56,6 +57,7 @@ export {
   // Tool-specific parameter names
   READ_FILE_PARAM_START_LINE,
   READ_FILE_PARAM_END_LINE,
+  READ_FILE_PARAM_SHOW_LINE_NUMBERS,
   WRITE_FILE_PARAM_CONTENT,
   GREP_PARAM_INCLUDE_PATTERN,
   GREP_PARAM_EXCLUDE_PATTERN,
@@ -67,13 +69,18 @@ export {
   GREP_PARAM_AFTER,
   GREP_PARAM_BEFORE,
   GREP_PARAM_NO_IGNORE,
+  GREP_PARAM_INCLUDE_HIDDEN,
+  GREP_PARAM_SEARCH_BINARY,
   EDIT_PARAM_INSTRUCTION,
   EDIT_PARAM_OLD_STRING,
   EDIT_PARAM_NEW_STRING,
   EDIT_PARAM_ALLOW_MULTIPLE,
+  EDIT_PARAM_EDITS,
   LS_PARAM_IGNORE,
   SHELL_PARAM_COMMAND,
   SHELL_PARAM_IS_BACKGROUND,
+  SHELL_PARAM_TIMEOUT_MS,
+  SHELL_PARAM_DELAY_MS,
   WEB_SEARCH_PARAM_QUERY,
   WEB_FETCH_PARAM_PROMPT,
   READ_MANY_PARAM_INCLUDE,
@@ -104,6 +111,7 @@ export {
 // Re-export sets for compatibility
 export { DEFAULT_LEGACY_SET } from './model-family-sets/default-legacy.js';
 export { GEMINI_3_SET } from './model-family-sets/gemini-3.js';
+export { LOCAL_SET } from './model-family-sets/local.js';
 
 /**
  * Resolves the appropriate tool set for a given model ID.
@@ -114,6 +122,8 @@ export function getToolSet(modelId?: string): CoreToolSet {
   switch (family) {
     case 'gemini-3':
       return GEMINI_3_SET;
+    case 'local':
+      return LOCAL_SET;
     case 'default-legacy':
     default:
       return DEFAULT_LEGACY_SET;

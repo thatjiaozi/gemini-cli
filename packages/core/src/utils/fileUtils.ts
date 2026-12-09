@@ -597,6 +597,7 @@ export interface ProcessedFileReadResult {
  * @param _fileSystemService Currently unused in this function; kept for signature stability.
  * @param startLine Optional 1-based line number to start reading from.
  * @param endLine Optional 1-based line number to end reading at (inclusive).
+ * @param showLineNumbers Optional flag to prefix each line with its 1-based line number.
  * @returns ProcessedFileReadResult object.
  */
 export async function processSingleFileContent(
@@ -605,6 +606,7 @@ export async function processSingleFileContent(
   _fileSystemService: FileSystemService,
   startLine?: number,
   endLine?: number,
+  showLineNumbers = false,
 ): Promise<ProcessedFileReadResult> {
   try {
     if (!fs.existsSync(filePath)) {
@@ -690,14 +692,19 @@ export async function processSingleFileContent(
         const selectedLines = lines.slice(actualStart, sliceEnd);
 
         let linesWereTruncatedInLength = false;
-        const formattedLines = selectedLines.map((line) => {
-          if (line.length > MAX_LINE_LENGTH_TEXT_FILE) {
+        const width = showLineNumbers ? String(sliceEnd).length : 0;
+        const formattedLines = selectedLines.map((line, idx) => {
+          let processedLine = line;
+          if (processedLine.length > MAX_LINE_LENGTH_TEXT_FILE) {
             linesWereTruncatedInLength = true;
-            return (
-              line.substring(0, MAX_LINE_LENGTH_TEXT_FILE) + '... [truncated]'
-            );
+            processedLine =
+              processedLine.substring(0, MAX_LINE_LENGTH_TEXT_FILE) +
+              '... [truncated]';
           }
-          return line;
+          if (showLineNumbers) {
+            return `${String(actualStart + idx + 1).padStart(width, ' ')} | ${processedLine}`;
+          }
+          return processedLine;
         });
 
         const isTruncated =

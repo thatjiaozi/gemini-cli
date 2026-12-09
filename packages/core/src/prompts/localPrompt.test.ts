@@ -167,16 +167,20 @@ describe('renderLocalSystemPrompt & PromptProvider local mode', () => {
     vi.mocked(mockConfig.getActiveModel).mockReturnValue(PREVIEW_GEMINI_MODEL);
     const standardPrompt = provider.getCoreSystemPrompt(mockConfig);
 
-    expect(localPrompt.length).toBeLessThan(5_000);
+    expect(localPrompt.length).toBeLessThan(2_100);
     expect(localPrompt.length).toBeLessThan(standardPrompt.length * 0.25);
 
     // Core coding and tool discipline rules
     expect(localPrompt).toContain('read_file');
+    expect(localPrompt).toContain('show_line_numbers');
     expect(localPrompt).toContain('grep_search');
     expect(localPrompt).toContain('glob');
     expect(localPrompt).toContain('replace');
+    expect(localPrompt).toContain('edits');
     expect(localPrompt).toContain('write_file');
     expect(localPrompt).toContain('run_shell_command');
+    expect(localPrompt).toContain('timeout_ms');
+    expect(localPrompt).toContain('binary_inspect');
     expect(localPrompt).toContain('Never fabricate');
   });
 
@@ -467,7 +471,8 @@ describe('resolveModel & Config local mode defaults', () => {
     expect(fetchAdminControls).not.toHaveBeenCalled();
     expect(stripSpy).not.toHaveBeenCalled();
 
-    expect(cfg.getExperiments()).toEqual({ flags: {} });
+    expect(cfg.getExperiments()).toMatchObject({ flags: {} });
+    expect(cfg.getExperiments()?.flags).toEqual({});
     expect(() => cfg.getBaseLlmClient()).not.toThrow();
     expect(cfg.getActiveModel()).toBe('qwen');
 

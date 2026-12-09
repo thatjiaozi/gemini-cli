@@ -449,6 +449,18 @@ describe('AgentRegistry', () => {
       expect(registry.getDefinition('cli_help')).toBeUndefined();
     });
 
+    it('should NOT register CLI help agent in local model mode', async () => {
+      const config = makeMockedConfig();
+      vi.spyOn(config, 'isLocalModelMode').mockReturnValue(true);
+      const registry = new TestableAgentRegistry(config);
+
+      await registry.initialize();
+
+      expect(registry.getDefinition('cli_help')).toBeUndefined();
+      expect(registry.getDefinition('codebase_investigator')).toBeDefined();
+      expect(registry.getDefinition('generalist')).toBeDefined();
+    });
+
     it('should register generalist agent by default', async () => {
       const config = makeMockedConfig();
       const registry = new TestableAgentRegistry(config);

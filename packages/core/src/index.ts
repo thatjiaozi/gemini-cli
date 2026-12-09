@@ -243,6 +243,7 @@ export type {
 
 // Export specific tool logic
 export * from './tools/read-file.js';
+export * from './tools/binary-inspect.js';
 export * from './tools/ls.js';
 export * from './tools/grep.js';
 export * from './tools/ripGrep.js';

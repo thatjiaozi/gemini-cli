@@ -143,7 +143,7 @@ async function calculateExactReplacement(
   context: ReplacementContext,
 ): Promise<ReplacementResult | null> {
   const { currentContent, params } = context;
-  const { old_string, new_string } = params;
+  const { old_string = '', new_string = '' } = params;
 
   const normalizedCode = currentContent;
   const normalizedSearch = old_string.replace(/\r\n/g, '\n');
@@ -182,7 +182,7 @@ async function calculateFlexibleReplacement(
   context: ReplacementContext,
 ): Promise<ReplacementResult | null> {
   const { currentContent, params } = context;
-  const { old_string, new_string } = params;
+  const { old_string = '', new_string = '' } = params;
 
   const normalizedCode = currentContent;
   const normalizedSearch = old_string.replace(/\r\n/g, '\n');
@@ -242,7 +242,7 @@ async function calculateRegexReplacement(
   context: ReplacementContext,
 ): Promise<ReplacementResult | null> {
   const { currentContent, params } = context;
-  const { old_string, new_string } = params;
+  const { old_string = '', new_string = '' } = params;
 
   // Normalize line endings for consistent processing.
   const normalizedSearch = old_string.replace(/\r\n/g, '\n');
@@ -308,7 +308,7 @@ export async function calculateReplacement(
   context: ReplacementContext,
 ): Promise<ReplacementResult> {
   const { currentContent, params } = context;
-  const { old_string, new_string } = params;
+  const { old_string = '', new_string = '' } = params;
   const normalizedSearch = old_string.replace(/\r\n/g, '\n');
   const normalizedReplace = new_string.replace(/\r\n/g, '\n');
 
@@ -389,6 +389,15 @@ export function getErrorReplaceResult(
 }
 
 /**
+ * A single search-and-replace hunk within a multi-hunk edit.
+ */
+export interface EditHunk {
+  old_string: string;
+  new_string: string;
+  allow_multiple?: boolean;
+}
+
+/**
  * Parameters for the Edit tool
  */
 export interface EditToolParams {
@@ -398,14 +407,19 @@ export interface EditToolParams {
   file_path: string;
 
   /**
-   * The text to replace
+   * The text to replace (required when `edits` is not provided)
    */
-  old_string: string;
+  old_string?: string;
 
   /**
-   * The text to replace it with
+   * The text to replace it with (required when `edits` is not provided)
    */
-  new_string: string;
+  new_string?: string;
+
+  /**
+   * Optional list of sequential search-and-replace hunks applied atomically to the same file
+   */
+  edits?: EditHunk[];
 
   /**
    * If true, the tool will replace all occurrences of `old_string` with `new_string`.
@@ -433,14 +447,28 @@ export function isEditToolParams(args: unknown): args is EditToolParams {
   if (typeof args !== 'object' || args === null) {
     return false;
   }
-  return (
-    'file_path' in args &&
-    typeof args.file_path === 'string' &&
+  if (!('file_path' in args) || typeof args.file_path !== 'string') {
+    return false;
+  }
+  const hasSingle =
     'old_string' in args &&
     typeof args.old_string === 'string' &&
     'new_string' in args &&
-    typeof args.new_string === 'string'
-  );
+    typeof args.new_string === 'string';
+  const hasEdits =
+    'edits' in args &&
+    Array.isArray(args.edits) &&
+    args.edits.length > 0 &&
+    args.edits.every(
+      (hunk) =>
+        typeof hunk === 'object' &&
+        hunk !== null &&
+        'old_string' in hunk &&
+        typeof hunk.old_string === 'string' &&
+        'new_string' in hunk &&
+        typeof hunk.new_string === 'string',
+    );
+  return hasSingle || hasEdits;
 }
 
 function fileDiffToSummary(diff: FileDiff, editData: CalculatedEdit) {
@@ -595,7 +623,7 @@ class EditToolInvocation
     const fixedEdit = await FixLLMEditWithInstruction(
       params.instruction ?? 'Apply the requested edit.',
       params.old_string,
-      params.new_string,
+      params.new_string ?? '',
       errorForLlmEditFixer,
       contentForLlmEditFixer,
       this.config.getBaseLlmClient(),
@@ -704,12 +732,15 @@ class EditToolInvocation
       fileExists = false;
     }
 
-    const isNewFile = params.old_string === '' && !fileExists;
+    const hasMultiEdits = Array.isArray(params.edits) && params.edits.length > 0;
+    const oldString = params.old_string ?? '';
+    const newString = params.new_string ?? '';
+    const isNewFile = !hasMultiEdits && oldString === '' && !fileExists;
 
     if (isNewFile) {
       return {
         currentContent,
-        newContent: params.new_string,
+        newContent: newString,
         occurrences: 1,
         isNewFile: true,
         error: undefined,
@@ -748,7 +779,92 @@ class EditToolInvocation
       };
     }
 
-    if (params.old_string === '') {
+    if (hasMultiEdits && params.edits) {
+      let workingContent = currentContent;
+      let totalOccurrences = 0;
+      let lastStrategy: ReplacementResult['strategy'];
+      const allMatchRanges: Array<{ start: number; end: number }> = [];
+
+      for (let i = 0; i < params.edits.length; i++) {
+        const hunk = params.edits[i];
+        if (hunk.old_string === '') {
+          return {
+            currentContent,
+            newContent: currentContent,
+            occurrences: 0,
+            isNewFile: false,
+            error: {
+              display: `Hunk ${i + 1}/${params.edits.length} failed: 'old_string' cannot be empty.`,
+              raw: `Hunk ${i + 1}/${params.edits.length} failed: 'old_string' cannot be empty for multi-hunk edits.`,
+              type: ToolErrorType.INVALID_TOOL_PARAMS,
+            },
+            originalLineEnding,
+          };
+        }
+
+        const hunkParams: EditToolParams = {
+          ...params,
+          old_string: hunk.old_string,
+          new_string: hunk.new_string,
+          allow_multiple: hunk.allow_multiple,
+        };
+
+        const hunkResult = await calculateReplacement(this.config, {
+          params: hunkParams,
+          currentContent: workingContent,
+          abortSignal,
+        });
+
+        const hunkError = getErrorReplaceResult(
+          hunkParams,
+          hunkResult.occurrences,
+          hunkResult.finalOldString,
+          hunkResult.finalNewString,
+        );
+
+        if (hunkError) {
+          const hint =
+            hunkError.type === ToolErrorType.EDIT_NO_OCCURRENCE_FOUND
+              ? findClosestRegionSnippet(workingContent, hunk.old_string)
+              : null;
+          const prefix = `Hunk ${i + 1}/${params.edits.length} failed: `;
+          return {
+            currentContent,
+            newContent: currentContent,
+            occurrences: 0,
+            isNewFile: false,
+            error: {
+              display: `${prefix}${hunkError.display}`,
+              raw: `${prefix}${hunkError.raw}${hint ?? ''}`,
+              type: hunkError.type,
+            },
+            originalLineEnding,
+          };
+        }
+
+        workingContent = hunkResult.newContent;
+        totalOccurrences += hunkResult.occurrences;
+        if (hunkResult.strategy) {
+          lastStrategy = hunkResult.strategy;
+        }
+        if (hunkResult.matchRanges) {
+          allMatchRanges.push(...hunkResult.matchRanges);
+        }
+      }
+
+      return {
+        currentContent,
+        newContent: workingContent,
+        occurrences: totalOccurrences,
+        isNewFile: false,
+        error: undefined,
+        originalLineEnding,
+        strategy: lastStrategy,
+        matchRanges: allMatchRanges.length > 0 ? allMatchRanges : undefined,
+      };
+    }
+
+    if (oldString === '') {
       return {
         currentContent,
         newContent: currentContent,
@@ -793,8 +909,18 @@ class EditToolInvocation
     const isJsonOrIpynb = ['.json', '.ipynb', '.jsonc', '.json5'].includes(
       fileExt,
     );
+    const skipLlmCorrection =
+      this.config.getDisableLLMCorrection() ||
+      this.config.isLocalModelMode?.() === true ||
+      isJsonOrIpynb;
 
-    if (this.config.getDisableLLMCorrection() || isJsonOrIpynb) {
+    if (skipLlmCorrection) {
+      if (initialError.type === ToolErrorType.EDIT_NO_OCCURRENCE_FOUND) {
+        const hint = findClosestRegionSnippet(currentContent, oldString);
+        if (hint) {
+          initialError.raw += hint;
+        }
+      }
       return {
         currentContent,
         newContent: currentContent,
@@ -878,6 +1004,7 @@ class EditToolInvocation
             // for info on a possible race condition where the file is modified on disk while being edited.
             this.params.old_string = editData.currentContent ?? '';
             this.params.new_string = result.content;
+            this.params.edits = undefined;
           }
         }
       },
@@ -891,18 +1018,23 @@ class EditToolInvocation
       this.resolvedPath,
       resolveActiveWorkspaceDir(this.config, this.params.file_path),
     );
-    if (this.params.old_string === '') {
+    if (this.params.edits && this.params.edits.length > 0) {
+      return `${shortenPath(relativePath)} (${this.params.edits.length} ${this.params.edits.length === 1 ? 'edit' : 'edits'})`;
+    }
+    const oldString = this.params.old_string ?? '';
+    const newString = this.params.new_string ?? '';
+    if (oldString === '') {
       return `Create ${shortenPath(relativePath)}`;
     }
 
     const oldStringSnippet =
-      this.params.old_string.split('\n')[0].substring(0, 30) +
-      (this.params.old_string.length > 30 ? '...' : '');
+      oldString.split('\n')[0].substring(0, 30) +
+      (oldString.length > 30 ? '...' : '');
     const newStringSnippet =
-      this.params.new_string.split('\n')[0].substring(0, 30) +
-      (this.params.new_string.length > 30 ? '...' : '');
+      newString.split('\n')[0].substring(0, 30) +
+      (newString.length > 30 ? '...' : '');
 
-    if (this.params.old_string === this.params.new_string) {
+    if (oldString === newString) {
       return `No file changes to ${shortenPath(relativePath)}`;
     }
     return `${shortenPath(relativePath)}: ${oldStringSnippet} => ${newStringSnippet}`;
@@ -1096,7 +1228,7 @@ ${snippet}`);
       }
       if (this.params.modified_by_user) {
         llmSuccessMessageParts.push(
-          `The confirmation step modified the \`new_string\` content to be: ${this.params.new_string}.`,
+          `The confirmation step modified the \`new_string\` content to be: ${this.params.new_string ?? ''}.`,
         );
       }
 
@@ -1183,6 +1315,51 @@ export class EditTool
     );
   }
 
+  override validateToolParams(params: EditToolParams): string | null {
+    if (
+      params &&
+      typeof params === 'object' &&
+      'edits' in params &&
+      params.edits !== undefined
+    ) {
+      if (typeof params.file_path !== 'string' || !params.file_path) {
+        return "The 'file_path' parameter must be non-empty.";
+      }
+      if (!Array.isArray(params.edits) || params.edits.length === 0) {
+        return "The 'edits' parameter must be a non-empty array.";
+      }
+      for (let i = 0; i < params.edits.length; i++) {
+        const hunk = params.edits[i];
+        if (!hunk || typeof hunk !== 'object' || Array.isArray(hunk)) {
+          return `edits[${i}] must be an object with 'old_string' and 'new_string'.`;
+        }
+        if (typeof hunk.old_string !== 'string') {
+          return `edits[${i}].old_string must be a string.`;
+        }
+        if (hunk.old_string === '') {
+          return `edits[${i}].old_string must be non-empty for multi-hunk edits.`;
+        }
+        if (typeof hunk.new_string !== 'string') {
+          return `edits[${i}].new_string must be a string.`;
+        }
+        if (
+          hunk.allow_multiple !== undefined &&
+          typeof hunk.allow_multiple !== 'boolean'
+        ) {
+          return `edits[${i}].allow_multiple must be a boolean.`;
+        }
+      }
+      if (
+        params.instruction !== undefined &&
+        typeof params.instruction !== 'string'
+      ) {
+        return "The 'instruction' parameter must be a string.";
+      }
+      return this.validateToolParamValues(params);
+    }
+    return super.validateToolParams(params);
+  }
+
   /**
    * Validates the parameters for the Edit tool
    * @param params Parameters to validate
@@ -1244,15 +1421,28 @@ export class EditTool
         return err instanceof Error ? err.message : String(err);
       }
     }
-    const newPlaceholders = detectOmissionPlaceholders(params.new_string);
-    if (newPlaceholders.length > 0) {
-      const oldPlaceholders = new Set(
-        detectOmissionPlaceholders(params.old_string),
-      );
 
-      for (const placeholder of newPlaceholders) {
-        if (!oldPlaceholders.has(placeholder)) {
-          return "`new_string` contains an omission placeholder (for example 'rest of methods ...'). Provide exact literal replacement text.";
+    const hunksToCheck: Array<{ old_string: string; new_string: string }> =
+      params.edits && params.edits.length > 0
+        ? params.edits
+        : [
+            {
+              old_string: params.old_string ?? '',
+              new_string: params.new_string ?? '',
+            },
+          ];
+
+    for (const hunk of hunksToCheck) {
+      const newPlaceholders = detectOmissionPlaceholders(hunk.new_string);
+      if (newPlaceholders.length > 0) {
+        const oldPlaceholders = new Set(
+          detectOmissionPlaceholders(hunk.old_string),
+        );
+
+        for (const placeholder of newPlaceholders) {
+          if (!oldPlaceholders.has(placeholder)) {
+            return "`new_string` contains an omission placeholder (for example 'rest of methods ...'). Provide exact literal replacement text.";
+          }
         }
       }
     }
@@ -1277,7 +1467,7 @@ export class EditTool
     return resolveToolDeclaration(EDIT_DEFINITION, modelId);
   }
 
-  getModifyContext(_: AbortSignal): ModifyContext<EditToolParams> {
+  getModifyContext(abortSignal: AbortSignal): ModifyContext<EditToolParams> {
     const resolvePath = (params: EditToolParams): string => {
       let pathBeforeRealResolve: string;
 
@@ -1353,11 +1543,30 @@ export class EditTool
           const currentContent = await this.config
             .getFileSystemService()
             .readTextFile(resolvedPath);
+          if (params.edits && params.edits.length > 0) {
+            let working = currentContent;
+            for (const hunk of params.edits) {
+              const res = await calculateReplacement(this.config, {
+                params: {
+                  ...params,
+                  old_string: hunk.old_string,
+                  new_string: hunk.new_string,
+                  allow_multiple: hunk.allow_multiple,
+                },
+                currentContent: working,
+                abortSignal,
+              });
+              working = res.newContent;
+            }
+            return working;
+          }
+          const oldString = params.old_string ?? '';
+          const newString = params.new_string ?? '';
           return applyReplacement(
             currentContent,
-            params.old_string,
-            params.new_string,
-            params.old_string === '' && currentContent === '',
+            oldString,
+            newString,
+            oldString === '' && currentContent === '',
           );
         } catch (err) {
           if (!isNodeError(err) || err.code !== 'ENOENT') throw err;
@@ -1369,12 +1578,13 @@ export class EditTool
         modifiedProposedContent: string,
         originalParams: EditToolParams,
       ): EditToolParams => {
-        const content = originalParams.new_string;
+        const content = originalParams.new_string ?? '';
         return {
           ...originalParams,
           ai_proposed_content: content,
           old_string: oldContent,
           new_string: modifiedProposedContent,
+          edits: undefined,
           modified_by_user: true,
         };
       },
@@ -1432,7 +1642,7 @@ async function calculateFuzzyReplacement(
   context: ReplacementContext,
 ): Promise<ReplacementResult | null> {
   const { currentContent, params } = context;
-  const { old_string, new_string } = params;
+  const { old_string = '', new_string = '' } = params;
 
   // Pre-check: Don't fuzzy match very short strings to avoid false positives
   if (old_string.length < 10) {
@@ -1565,4 +1775,294 @@ async function calculateFuzzyReplacement(
   }
 
   return null;
+}
+
+const CLOSEST_REGION_TIME_BUDGET_MS = 4;
+const CLOSEST_REGION_CONTEXT_LINES = 5;
+const CLOSEST_REGION_MAX_SNIPPET_LINES = 20;
+const CLOSEST_REGION_MIN_SCORE = 0.4;
+
+function extractSubTokens(line: string): string[] {
+  return line
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function isTrivialCodeLine(trimmed: string): boolean {
+  return trimmed.length <= 2 || /^[{}()[\];,]+$/.test(trimmed);
+}
+
+function tokenDiceSimilarity(
+  aTokens: Set<string>,
+  bTokens: Set<string>,
+): number {
+  if (aTokens.size === 0 || bTokens.size === 0) return 0;
+  let overlap = 0;
+  const [smaller, larger] =
+    aTokens.size <= bTokens.size ? [aTokens, bTokens] : [bTokens, aTokens];
+  for (const tok of smaller) {
+    if (larger.has(tok)) overlap++;
+  }
+  return overlap === 0 ? 0 : (2 * overlap) / (aTokens.size + bTokens.size);
+}
+
+function computeAnchorLineSimilarity(
+  trimmedFileLine: string,
+  fileTokens: Set<string>,
+  anchorTrimmed: string,
+  anchorTokens: Set<string>,
+): number {
+  if (trimmedFileLine === anchorTrimmed) {
+    return isTrivialCodeLine(trimmedFileLine) ? 0.1 : 1.0;
+  }
+  const minLen = Math.min(trimmedFileLine.length, anchorTrimmed.length);
+  const maxLen = Math.max(trimmedFileLine.length, anchorTrimmed.length);
+  if (
+    minLen >= 6 &&
+    (trimmedFileLine.includes(anchorTrimmed) ||
+      anchorTrimmed.includes(trimmedFileLine))
+  ) {
+    return 0.6 + 0.35 * (minLen / maxLen);
+  }
+  const dice = tokenDiceSimilarity(fileTokens, anchorTokens);
+  if (isTrivialCodeLine(anchorTrimmed) || isTrivialCodeLine(trimmedFileLine)) {
+    return Math.min(dice, 0.1);
+  }
+  return dice;
+}
+
+/**
+ * Finds the closest candidate region in `content` when `oldString` fails to match,
+ * bounded to <5ms so huge files never lag. Returns a 1-based line-numbered context
+ * snippet or null when no plausible region is found.
+ */
+export function findClosestRegionSnippet(
+  content: string,
+  oldString: string,
+): string | null {
+  if (!content || !oldString) {
+    return null;
+  }
+  const startTime = performance.now();
+  const normalizedContent = content.replace(/\r\n/g, '\n');
+  const rawLines = normalizedContent.split('\n');
+  if (
+    rawLines.length > 1 &&
+    rawLines[rawLines.length - 1] === '' &&
+    normalizedContent.endsWith('\n')
+  ) {
+    rawLines.pop();
+  }
+  if (rawLines.length === 0) {
+    return null;
+  }
+
+  const normalizedSearch = oldString.replace(/\r\n/g, '\n');
+  const searchLines = normalizedSearch.split('\n');
+  const nonEmptyTrimmed = searchLines
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (nonEmptyTrimmed.length === 0) {
+    return null;
+  }
+
+  // Prioritize up to 12 most informative anchor lines (longest lines first)
+  const uniqueAnchors = Array.from(new Set(nonEmptyTrimmed));
+  const selectedAnchors =
+    uniqueAnchors.length <= 12
+      ? uniqueAnchors
+      : [...uniqueAnchors].sort((a, b) => b.length - a.length).slice(0, 12);
+
+  const anchors = selectedAnchors.map((trimmed) => ({
+    trimmed: trimmed.slice(0, 500),
+    tokens: new Set(extractSubTokens(trimmed.slice(0, 500))),
+  }));
+  const exactAnchorSet = new Set(anchors.map((a) => a.trimmed));
+  const allAnchorTokens = new Set<string>();
+  for (const anchor of anchors) {
+    for (const tok of anchor.tokens) {
+      allAnchorTokens.add(tok);
+    }
+  }
+
+  const singleWordAnchor =
+    anchors.length === 1 &&
+    !/\s/.test(anchors[0].trimmed) &&
+    anchors[0].trimmed.length >= 4
+      ? anchors[0].trimmed.toLowerCase()
+      : null;
+
+  const lineScores = new Float64Array(rawLines.length);
+  let bestLineIdx = -1;
+  let bestLineScore = 0;
+
+  for (let i = 0; i < rawLines.length; i++) {
+    if ((i & 255) === 0 && i > 0) {
+      if (performance.now() - startTime > CLOSEST_REGION_TIME_BUDGET_MS) {
+        break;
+      }
+    }
+    const trimmed = rawLines[i].trim();
+    if (!trimmed) {
+      continue;
+    }
+    const capped = trimmed.length > 500 ? trimmed.slice(0, 500) : trimmed;
+
+    if (exactAnchorSet.has(capped)) {
+      const score = isTrivialCodeLine(capped) ? 0.1 : 1.0;
+      lineScores[i] = score;
+      if (score > bestLineScore) {
+        bestLineScore = score;
+        bestLineIdx = i;
+      }
+      continue;
+    }
+
+    const tokenList = extractSubTokens(capped);
+    let hasSharedToken = false;
+    for (const tok of tokenList) {
+      if (allAnchorTokens.has(tok)) {
+        hasSharedToken = true;
+        break;
+      }
+    }
+
+    let maxScore = 0;
+    if (hasSharedToken) {
+      const fileTokens = new Set(tokenList);
+      for (const anchor of anchors) {
+        const score = computeAnchorLineSimilarity(
+          capped,
+          fileTokens,
+          anchor.trimmed,
+          anchor.tokens,
+        );
+        if (score > maxScore) {
+          maxScore = score;
+        }
+      }
+    } else {
+      for (const anchor of anchors) {
+        if (
+          anchor.trimmed.length >= 6 &&
+          (capped.includes(anchor.trimmed) || anchor.trimmed.includes(capped))
+        ) {
+          const minLen = Math.min(capped.length, anchor.trimmed.length);
+          const maxLen = Math.max(capped.length, anchor.trimmed.length);
+          const score = 0.6 + 0.35 * (minLen / maxLen);
+          if (score > maxScore) {
+            maxScore = score;
+          }
+        }
+      }
+    }
+
+    // Fast Levenshtein fallback for single-word / identifier typos inside a line
+    if (
+      maxScore < 0.65 &&
+      singleWordAnchor !== null &&
+      performance.now() - startTime < CLOSEST_REGION_TIME_BUDGET_MS * 0.75
+    ) {
+      const targetLen = singleWordAnchor.length;
+      const rawWords = capped.toLowerCase().split(/[^a-z0-9_]+/);
+      for (const word of rawWords) {
+        if (
+          word.length < targetLen * 0.5 ||
+          word.length > targetLen * 2
+        ) {
+          continue;
+        }
+        const maxLen = Math.max(word.length, targetLen);
+        const dist = levenshtein.get(word, singleWordAnchor);
+        const sim = 1 - dist / maxLen;
+        if (sim >= 0.65 && sim > maxScore) {
+          maxScore = sim;
+        }
+      }
+    }
+
+    if (maxScore > 0) {
+      lineScores[i] = maxScore;
+      if (maxScore > bestLineScore) {
+        bestLineScore = maxScore;
+        bestLineIdx = i;
+      }
+    }
+  }
+
+  if (bestLineIdx === -1 || bestLineScore < CLOSEST_REGION_MIN_SCORE) {
+    return null;
+  }
+
+  const windowSize = Math.min(
+    rawLines.length,
+    Math.max(1, searchLines.length),
+  );
+  let winStart = bestLineIdx;
+  let winEnd = bestLineIdx;
+
+  if (windowSize > 1) {
+    let currentSum = 0;
+    for (let i = 0; i < windowSize; i++) {
+      currentSum += lineScores[i];
+    }
+    let bestSum = currentSum;
+    let bestStart = 0;
+    for (let i = windowSize; i < rawLines.length; i++) {
+      currentSum += lineScores[i] - lineScores[i - windowSize];
+      if (currentSum > bestSum) {
+        bestSum = currentSum;
+        bestStart = i - windowSize + 1;
+      }
+    }
+    let windowPeak = 0;
+    for (let i = bestStart; i < bestStart + windowSize; i++) {
+      if (lineScores[i] > windowPeak) {
+        windowPeak = lineScores[i];
+      }
+    }
+    if (windowPeak >= CLOSEST_REGION_MIN_SCORE) {
+      winStart = bestStart;
+      winEnd = bestStart + windowSize - 1;
+    }
+  }
+
+  let snippetStart = Math.max(0, winStart - CLOSEST_REGION_CONTEXT_LINES);
+  let snippetEnd = Math.min(
+    rawLines.length - 1,
+    winEnd + CLOSEST_REGION_CONTEXT_LINES,
+  );
+  if (snippetEnd - snippetStart + 1 > CLOSEST_REGION_MAX_SNIPPET_LINES) {
+    let peakInWin = winStart;
+    for (let i = winStart; i <= winEnd; i++) {
+      if (lineScores[i] > lineScores[peakInWin]) {
+        peakInWin = i;
+      }
+    }
+    const half = Math.floor(CLOSEST_REGION_MAX_SNIPPET_LINES / 2);
+    snippetStart = Math.max(0, peakInWin - half);
+    snippetEnd = Math.min(
+      rawLines.length - 1,
+      snippetStart + CLOSEST_REGION_MAX_SNIPPET_LINES - 1,
+    );
+    snippetStart = Math.max(
+      0,
+      snippetEnd - CLOSEST_REGION_MAX_SNIPPET_LINES + 1,
+    );
+  }
+
+  const startLineNum = snippetStart + 1;
+  const endLineNum = snippetEnd + 1;
+  const width = String(endLineNum).length;
+  const snippetLines: string[] = [];
+  for (let i = snippetStart; i <= snippetEnd; i++) {
+    const lineText =
+      rawLines[i].length > 200
+        ? rawLines[i].slice(0, 200) + '...'
+        : rawLines[i];
+    snippetLines.push(`${String(i + 1).padStart(width, ' ')} | ${lineText}`);
+  }
+  return `\n\nClosest region in file (lines ${startLineNum}-${endLineNum}):\n${snippetLines.join('\n')}`;
 }

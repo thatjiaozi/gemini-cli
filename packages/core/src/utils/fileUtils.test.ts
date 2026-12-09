@@ -1845,6 +1845,36 @@ describe('fileUtils', () => {
         openSpy.mockRestore();
       }
     });
+
+    it('should prefix 1-based padded line numbers when showLineNumbers is true', async () => {
+      const lines = Array.from({ length: 12 }, (_, i) => `Line ${i + 1}`);
+      actualNodeFs.writeFileSync(testTextFilePath, lines.join('\n'));
+
+      const fullResult = await processSingleFileContent(
+        testTextFilePath,
+        tempRootDir,
+        new StandardFileSystemService(),
+        undefined,
+        undefined,
+        true,
+      );
+      expect(fullResult.llmContent).toContain(' 1 | Line 1\n');
+      expect(fullResult.llmContent).toContain(' 9 | Line 9\n');
+      expect(fullResult.llmContent).toContain('10 | Line 10\n');
+      expect(fullResult.llmContent).toContain('12 | Line 12');
+
+      const pagedResult = await processSingleFileContent(
+        testTextFilePath,
+        tempRootDir,
+        new StandardFileSystemService(),
+        8,
+        10,
+        true,
+      );
+      expect(pagedResult.llmContent).toBe(
+        ' 8 | Line 8\n 9 | Line 9\n10 | Line 10',
+      );
+    });
   });
 
   describe('saveTruncatedToolOutput', () => {

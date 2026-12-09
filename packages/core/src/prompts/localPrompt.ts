@@ -11,6 +11,7 @@ import {
   ACTIVATE_SKILL_TOOL_NAME,
   AGENT_TOOL_NAME,
   ASK_USER_TOOL_NAME,
+  BINARY_INSPECT_TOOL_NAME,
   EDIT_PARAM_OLD_STRING,
   EDIT_TOOL_NAME,
   EXIT_PLAN_MODE_TOOL_NAME,
@@ -25,6 +26,11 @@ import {
   TRACKER_UPDATE_TASK_TOOL_NAME,
   WRITE_FILE_TOOL_NAME,
 } from '../tools/tool-names.js';
+import {
+  EDIT_PARAM_EDITS,
+  READ_FILE_PARAM_SHOW_LINE_NUMBERS,
+  SHELL_PARAM_TIMEOUT_MS,
+} from '../tools/definitions/base-declarations.js';
 import {
   renderFinalShell,
   type AgentSkillOptions,
@@ -182,11 +188,12 @@ export function renderLocalSystemPrompt(
 - **Context Precedence:** Mandates in ${formattedFilenames} override general defaults (except safety and security rules).${hierarchicalRule}
 
 # Tool Usage & Discipline
-- **Inspect First:** Search with \`${GREP_TOOL_NAME}\` / \`${GLOB_TOOL_NAME}\` and read target files with \`${READ_FILE_TOOL_NAME}\` (\`${READ_FILE_PARAM_START_LINE}\`, \`${READ_FILE_PARAM_END_LINE}\`) before editing.
-- **Batch Calls:** Issue independent read and search calls in parallel in the same turn to minimize round trips and avoid redundant re-reads.
-- **Surgical Edits:** Make minimal, idiomatic edits with \`${EDIT_TOOL_NAME}\` (provide unambiguous \`${EDIT_PARAM_OLD_STRING}\` context) or \`${WRITE_FILE_TOOL_NAME}\`. Never make multiple \`${EDIT_TOOL_NAME}\` calls to the same file in a single turn.
-- **Verify Changes:** Run targeted tests, type-checks, or builds via \`${SHELL_TOOL_NAME}\` with non-interactive flags (\`--no-pager\`, single-run modes) and confirm passing results.
-- **Turn Completion:** After tool responses or edits, always invoke the next tool or return a clear technical summary—never return an empty response.${nonInteractiveRule}${yoloRule}${gitRule}${skillMandate}${modeSection}${trackerSection}${renderLocalSubAgents(options.subAgents)}${renderLocalSkills(options.skills)}${renderLocalSandbox(options.sandbox)}`;
+- **Inspect First:** Search with \`${GREP_TOOL_NAME}\` / \`${GLOB_TOOL_NAME}\` and read target files with \`${READ_FILE_TOOL_NAME}\` (\`${READ_FILE_PARAM_START_LINE}\`, \`${READ_FILE_PARAM_END_LINE}\`; use \`${READ_FILE_PARAM_SHOW_LINE_NUMBERS}\` when exact line references matter).
+- **Batch Calls:** Issue independent read/search calls in parallel in one turn; avoid redundant re-reads.
+- **Surgical Edits:** Make minimal edits with \`${EDIT_TOOL_NAME}\` (unambiguous \`${EDIT_PARAM_OLD_STRING}\` context) or \`${WRITE_FILE_TOOL_NAME}\`; use multi-hunk \`${EDIT_PARAM_EDITS}\` to batch edits to one file in one call instead of multiple \`${EDIT_TOOL_NAME}\` calls.
+- **Binary Analysis:** Use \`${BINARY_INSPECT_TOOL_NAME}\` for read-only static binary analysis (ELF/PE headers, checksec mitigations, sections, symbols, strings, hexdump, bounded disassembly) instead of raw \`objdump\`/\`xxd\`/\`strings\` via shell.
+- **Verify Changes:** Run targeted tests/builds via \`${SHELL_TOOL_NAME}\` with non-interactive flags (\`--no-pager\`, single-run modes) and \`${SHELL_PARAM_TIMEOUT_MS}\` for bounded repros, tests, or network probes.
+- **Turn Completion:** After tool responses or edits, invoke the next tool or return a clear technical summary—never return an empty response.${nonInteractiveRule}${yoloRule}${gitRule}${skillMandate}${modeSection}${trackerSection}${renderLocalSubAgents(options.subAgents)}${renderLocalSkills(options.skills)}${renderLocalSandbox(options.sandbox)}`;
 
   const finalPrompt = renderFinalShell(
     basePrompt,

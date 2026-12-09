@@ -42,6 +42,8 @@ export const GREP_PARAM_CONTEXT = 'context';
 export const GREP_PARAM_AFTER = 'after';
 export const GREP_PARAM_BEFORE = 'before';
 export const GREP_PARAM_NO_IGNORE = 'no_ignore';
+export const GREP_PARAM_INCLUDE_HIDDEN = 'include_hidden';
+export const GREP_PARAM_SEARCH_BINARY = 'search_binary';
 
 // -- list_directory --
 export const LS_TOOL_NAME = 'list_directory';
@@ -51,11 +53,14 @@ export const LS_PARAM_IGNORE = 'ignore';
 export const READ_FILE_TOOL_NAME = 'read_file';
 export const READ_FILE_PARAM_START_LINE = 'start_line';
 export const READ_FILE_PARAM_END_LINE = 'end_line';
+export const READ_FILE_PARAM_SHOW_LINE_NUMBERS = 'show_line_numbers';
 
 // -- run_shell_command --
 export const SHELL_TOOL_NAME = 'run_shell_command';
 export const SHELL_PARAM_COMMAND = 'command';
 export const SHELL_PARAM_IS_BACKGROUND = 'is_background';
+export const SHELL_PARAM_TIMEOUT_MS = 'timeout_ms';
+export const SHELL_PARAM_DELAY_MS = 'delay_ms';
 
 // -- write_file --
 export const WRITE_FILE_TOOL_NAME = 'write_file';
@@ -67,6 +72,7 @@ export const EDIT_PARAM_INSTRUCTION = 'instruction';
 export const EDIT_PARAM_OLD_STRING = 'old_string';
 export const EDIT_PARAM_NEW_STRING = 'new_string';
 export const EDIT_PARAM_ALLOW_MULTIPLE = 'allow_multiple';
+export const EDIT_PARAM_EDITS = 'edits';
 
 // -- google_web_search --
 export const WEB_SEARCH_TOOL_NAME = 'google_web_search';
